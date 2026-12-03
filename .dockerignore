@@ -3,3 +3,7 @@
 .github
 **/__pycache__
 tests
+.env*
+node_modules
+*.md
+!README.md
