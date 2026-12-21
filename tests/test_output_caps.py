@@ -150,7 +150,69 @@ async def test_list_folder_caps_entries_and_says_so() -> None:
     assert r.data is not None
     assert r.data["total_entries"] == MAX_FOLDER_ENTRIES + 100 and r.data["truncated"] is True
     assert 0 < len(r.data["entries"]) <= MAX_FOLDER_ENTRIES
+    assert r.data["next_cursor"] == str(len(r.data["entries"]))
     assert wire(r) <= WIRE_LIMIT
+
+
+async def read_pages(url: str, tool: str, args: dict[str, Any], key: str) -> tuple[list, int]:
+    """Follow next_cursor to the end; every entry and the page count."""
+    got: list[Any] = []
+    pages = 0
+    while True:
+        r = await ok(url, tool, args)
+        assert r.data is not None
+        pages += 1
+        assert wire(r) <= WIRE_LIMIT, (tool, wire(r))
+        got.extend(r.data[key])
+        if r.data["next_cursor"] is None:
+            return got, pages
+        args = {**args, "cursor": r.data["next_cursor"]}
+
+
+LONG = "Muuttopalvelut – “lainausmerkit” ja " + ESCAPES
+
+
+async def test_list_branches_pages_every_branch_within_the_limit() -> None:
+    names = [f"lane/{LONG.replace(' ', '-')}{'x' * 60}-{i:04d}" for i in range(700)]
+    repo = FakeRepo(branches={"main": {}, **{n: {} for n in names}})
+    with world(repo) as (url, _):
+        s = await sid(url)
+        base = {"session_id": s, "repo": "acme/site"}
+        got, pages = await read_pages(url, "list_branches", base, "branches")
+        assert sorted(b["name"] for b in got) == sorted(["main", *names]) and pages >= 2
+        small = await ok(url, "list_branches", {**base, "limit": 3})
+        assert small.data is not None
+        assert len(small.data["branches"]) == 3 and small.data["next_cursor"] == "3"
+        assert small.data["total_branches"] == 701
+        for bad in ("abc", "-1", "702", "701"):
+            r = await call_tool(url, "p", "list_branches", {**base, "cursor": bad})
+            assert r.is_error, bad
+        for bad_limit in (0, 501):
+            r = await call_tool(url, "p", "list_branches", {**base, "limit": bad_limit})
+            assert r.is_error, bad_limit
+
+
+async def test_list_repos_pages_every_repository_within_the_limit() -> None:
+    fake = FakeForgejo()
+    repos = {
+        f"acme/repository-{i:03d}": FakeRepo(branches={"main": {}}, description=LONG * 8)
+        for i in range(200)
+    }
+    fake.add_host(HOST, TOKEN, "bot", repos)
+    services = fake_services(fake, [tenant("t", f"https://{HOST}", "TEST_FORGEJO")])
+    with serve(build_app(services, Principals({"p": PERSON}))) as url:
+        s = await sid(url)
+        got, pages = await read_pages(url, "list_repos", {"session_id": s}, "repos")
+    assert sorted(r["repo"] for r in got) == sorted(repos) and pages >= 2
+
+
+async def test_list_folder_pages_to_the_end() -> None:
+    files = {f"many/{'n' * 40}{ESCAPES * 20}{i:04d}.js": b"x" for i in range(1200)}
+    with world(FakeRepo(branches={"main": files})) as (url, _):
+        s = await sid(url)
+        args = {"session_id": s, "repo": "acme/site", "path": "many"}
+        got, pages = await read_pages(url, "list_folder", args, "entries")
+    assert sorted(e["path"] for e in got) == sorted(files) and pages >= 3
 
 
 async def test_diff_branch_caps_commits_messages_and_diffs() -> None:

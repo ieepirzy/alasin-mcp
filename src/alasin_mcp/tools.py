@@ -148,6 +148,9 @@ RESULT_BUDGET = 28_000
 MAX_DIFF_FILES = 50
 MAX_DIFF_COMMITS = 100
 MAX_FOLDER_ENTRIES = 500
+# The list tools page: at most this many entries a page (limit), and never
+# more than RESULT_BUDGET; next_cursor says where the next page starts.
+MAX_PAGE = 500
 MAX_STATUSES = 30
 _PREVIEW_SLUG = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
 _TRAILER_LINE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*: .+$")
@@ -155,6 +158,22 @@ _IDENTITY = validation.IDENTITY
 
 SessionId = Annotated[str, Field(description="The session_id returned by begin_change.")]
 RepoArg = Annotated[str, Field(description="Repository as 'owner/name'.")]
+PageLimit = Annotated[
+    int,
+    Field(
+        ge=1,
+        le=MAX_PAGE,
+        description=f"Most entries to return (1-{MAX_PAGE}); a page also stops at about "
+        f"{RESULT_BUDGET // 1000} KB.",
+    ),
+]
+PageCursor = Annotated[
+    str,
+    Field(
+        max_length=20,
+        description="next_cursor from the previous page; empty for the first page.",
+    ),
+]
 
 
 class PolicyError(Exception):
@@ -530,6 +549,7 @@ _RESULT_KEEP = frozenset(
         "size",
         "encoding",
         "truncated",
+        "next_cursor",
         "files_changed",
         "tenant",
         "auth_mode",
@@ -843,6 +863,32 @@ def _json_size(text: str) -> int:
     return len(json.dumps(text, ensure_ascii=False).encode("utf-8")) - 2
 
 
+def _page(
+    items: list[dict[str, Any]], cursor: str, limit: int
+) -> tuple[list[dict[str, Any]], str | None]:
+    """One page of ``items``: from ``cursor`` (an index this function
+    returned, or empty for the start), at most ``limit`` entries and within
+    RESULT_BUDGET bytes of JSON as the text copy shows it. Also the cursor of the next page, or None
+    when this page reaches the end."""
+    if cursor and not (cursor.isascii() and cursor.isdigit()):
+        raise InvalidInput("cursor must be a next_cursor this tool returned")
+    start = int(cursor or 0)
+    if start > len(items) or (cursor and start == len(items)):
+        raise InvalidInput("cursor is past the end; list again from the start")
+    budget = RESULT_BUDGET
+    page: list[dict[str, Any]] = []
+    for item in items[start : start + limit]:
+        # As the text copy shows it, the larger of the two copies: indented
+        # two levels deep, then the comma and newline after it.
+        shown = json.dumps(item, ensure_ascii=False, indent=2)
+        budget -= len(shown.encode("utf-8")) + 4 * (shown.count("\n") + 1) + 2
+        if budget < 0 and page:
+            break
+        page.append(item)
+    end = start + len(page)
+    return page, (str(end) if end < len(items) else None)
+
+
 def _char_json_size(ch: str) -> int:
     if ch in '"\\\n\r\t\b\f':
         return 2
@@ -1063,11 +1109,14 @@ def build_server(services: Services) -> MCPServer:
         return await services.call(ctx, "begin_change", {"intent": intent}, None, body)
 
     @server.tool(
-        description="List the repositories you can work in.",
+        description="List the repositories you can work in, a page at a time: pass "
+        "next_cursor back as cursor until it is null.",
         annotations=READ_ONLY,
         structured_output=True,
     )
-    async def list_repos(ctx: Context, session_id: SessionId) -> dict[str, Any]:
+    async def list_repos(
+        ctx: Context, session_id: SessionId, limit: PageLimit = MAX_PAGE, cursor: PageCursor = ""
+    ) -> dict[str, Any]:
         async def body(call: Call) -> dict[str, Any]:
             cred = await call.credential(None)
             # Repos the configuration names outright are looked up one by one,
@@ -1105,26 +1154,34 @@ def build_server(services: Services) -> MCPServer:
                             "archived": bool(r.get("archived")),
                         },
                     )
-            return {"repos": list(out.values())}
+            page, next_cursor = _page(list(out.values()), cursor, limit)
+            return {"repos": page, "total_repos": len(out), "next_cursor": next_cursor}
 
-        return await services.call(ctx, "list_repos", {}, session_id, body)
+        args = {"limit": limit, "cursor": cursor}
+        return await services.call(ctx, "list_repos", args, session_id, body)
 
     @server.tool(
         description="List a repository's branches, with whether a protection rule covers "
-        "each. Covered work branches still take commits of the paths their rule allows.",
+        "each. Covered work branches still take commits of the paths their rule allows. A "
+        "page at a time: pass next_cursor back as cursor until it is null.",
         annotations=READ_ONLY,
         structured_output=True,
     )
-    async def list_branches(ctx: Context, session_id: SessionId, repo: RepoArg) -> dict[str, Any]:
+    async def list_branches(
+        ctx: Context,
+        session_id: SessionId,
+        repo: RepoArg,
+        limit: PageLimit = MAX_PAGE,
+        cursor: PageCursor = "",
+    ) -> dict[str, Any]:
         async def body(call: Call) -> dict[str, Any]:
             r = call.check_repo(repo)
             cred = await call.credential(r)
             async with call.client(cred) as client:
                 info = await call.repo_info(client, r)
                 branches = await client.branches(r)
-            return {
-                "default_branch": info.get("default_branch"),
-                "branches": [
+            page, next_cursor = _page(
+                [
                     {
                         "name": b["name"],
                         "protected": bool(b.get("protected")),
@@ -1132,18 +1189,33 @@ def build_server(services: Services) -> MCPServer:
                     }
                     for b in branches
                 ],
+                cursor,
+                limit,
+            )
+            return {
+                "default_branch": info.get("default_branch"),
+                "branches": page,
+                "total_branches": len(branches),
+                "next_cursor": next_cursor,
             }
 
-        return await services.call(ctx, "list_branches", {"repo": repo}, session_id, body)
+        args = {"repo": repo, "limit": limit, "cursor": cursor}
+        return await services.call(ctx, "list_branches", args, session_id, body)
 
     @server.tool(
         description="List a folder. path '' is the repository root; ref defaults to the "
-        "default branch.",
+        "default branch. A page at a time: pass next_cursor back as cursor until it is null.",
         annotations=READ_ONLY,
         structured_output=True,
     )
     async def list_folder(
-        ctx: Context, session_id: SessionId, repo: RepoArg, path: str = "", ref: str = ""
+        ctx: Context,
+        session_id: SessionId,
+        repo: RepoArg,
+        path: str = "",
+        ref: str = "",
+        limit: PageLimit = MAX_FOLDER_ENTRIES,
+        cursor: PageCursor = "",
     ) -> dict[str, Any]:
         async def body(call: Call) -> dict[str, Any]:
             r = call.check_repo(repo)
@@ -1154,27 +1226,29 @@ def build_server(services: Services) -> MCPServer:
                 listing = await client.contents(r, p, rf)
             if not isinstance(listing, list):
                 raise InvalidInput(f"'{p}' is a file; use read_file")
-            entries: list[dict[str, Any]] = []
-            budget = RESULT_BUDGET
-            for e in listing[:MAX_FOLDER_ENTRIES]:
-                entry = {
-                    "name": e.get("name"),
-                    "path": e.get("path"),
-                    "type": e.get("type"),
-                    "size": e.get("size"),
-                }
-                budget -= _json_size(json.dumps(entry, ensure_ascii=False))
-                if budget < 0:
-                    break
-                entries.append(entry)
+            entries, next_cursor = _page(
+                [
+                    {
+                        "name": e.get("name"),
+                        "path": e.get("path"),
+                        "type": e.get("type"),
+                        "size": e.get("size"),
+                    }
+                    for e in listing
+                ],
+                cursor,
+                min(limit, MAX_FOLDER_ENTRIES),
+            )
             return {
                 "path": p,
                 "entries": entries,
                 "total_entries": len(listing),
-                "truncated": len(entries) < len(listing),
+                # Kept for callers that read it: this page is not the whole folder.
+                "truncated": next_cursor is not None or bool(cursor),
+                "next_cursor": next_cursor,
             }
 
-        args = {"repo": repo, "path": path, "ref": ref}
+        args = {"repo": repo, "path": path, "ref": ref, "limit": limit, "cursor": cursor}
         return await services.call(ctx, "list_folder", args, session_id, body)
 
     @server.tool(
