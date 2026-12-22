@@ -28,7 +28,7 @@ from starlette.applications import Starlette
 
 from alasin_mcp.app import build_app
 from alasin_mcp.auth import Principal, StaticTokenVerifier
-from alasin_mcp.config import PreviewsConfig, ProposalsConfig, SecretRef
+from alasin_mcp.config import GitAccessConfig, PreviewsConfig, ProposalsConfig, SecretRef
 from tests.harness import FakeForgejo, FakeRepo, fake_services, tenant
 
 HOST = "forgejo.budget.invalid"
@@ -36,6 +36,7 @@ TENANT = "budget"
 SUBJECT = "budget-ci"
 SESSION = "ws_budget-ci-fixture-session"
 REPO = "acme/site"
+OWNED = "lane/budget-owned"
 PORT = 8765
 # Fixture values, not credentials: every service here is a fake.
 FORGEJO_TOKEN_ENV = "ALASIN_BUDGET_FORGEJO_TOKEN"  # noqa: S105 - a variable's name
@@ -69,7 +70,12 @@ def world() -> FakeForgejo:
     work = dict(main)
     for i in range(DIFF_FILES):
         work[f"src/module_{i:03d}.py"] = ((ESCAPES * 10 + _text(60) + "\n") * 800).encode()
-    branches: dict[str, dict[str, bytes]] = {"main": main, "lane/budget-diff": work}
+    branches: dict[str, dict[str, bytes]] = {
+        "main": main,
+        "lane/budget-diff": work,
+        # The caller's own work branch: the write tools succeed on it.
+        OWNED: dict(main),
+    }
     for i in range(BRANCHES):
         branches[f"lane/{_text(40).replace(' ', '-').replace(',', '').lower()}-{i:04d}"] = main
     site = FakeRepo(branches=branches, protected={"main"})
@@ -124,7 +130,12 @@ class _Proposer:
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         if not request.url.path.endswith("/status"):
-            return httpx.Response(409, json={"refused": ["fixture: proposing is not measured"]})
+            # The largest answer to a proposal: refused, with every reason
+            # the service may give at its longest.
+            return httpx.Response(
+                422,
+                json={"refused": [f"{i}: {_text(400)} \x1b[31m{ESCAPES}" for i in range(25)]},
+            )
         check: dict[str, Any] = {
             "conclusion": "failure",
             "title": _text(400),
@@ -171,12 +182,15 @@ def build(token: str) -> Starlette:
             url="http://proposer.budget.invalid:8081/v1/proposals",
             secret=SecretRef(env=PROPOSALS_SECRET_ENV),
         ),
+        git_access=GitAccessConfig(public_url="https://alasin.budget.invalid"),
         previews=PreviewsConfig(
             base_url="https://previews.budget.invalid/p/",
             upload_context="ci / upload (push)",
         ),
     )
     services = fake_services(fake, [t], proposal_transport=httpx.MockTransport(_Proposer().handle))
+    services.store.reserve_branch(TENANT, REPO, OWNED, SUBJECT, 86400)
+    services.store.confirm_branch(TENANT, REPO, OWNED, SUBJECT)
     created = services.store.create_session(TENANT, SUBJECT, "0" * 32, "0" * 16, "budget", 86400)
     # The cases name the session; ids are otherwise random.
     services.store._q(

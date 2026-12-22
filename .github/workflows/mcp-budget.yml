@@ -39,8 +39,8 @@ jobs:
     runs-on: mira-ci
     timeout-minutes: 30
     env:
-      # ieepirzy/tyyni at the merge of tyyni#131; a commit, never a branch.
-      TYYNI_REF: "ba4d1b69981a9eca89705dd06e1abe4b6a6bf3d9"
+      # ieepirzy/tyyni at the merge of tyyni#135; a commit, never a branch.
+      TYYNI_REF: "09ea76f467aacc66d79126205cd92e6a66e44155"
       # The cases may not shrink since base (mcp_response_budget's base).
       TYYNI_MCP_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
       # A fixture bearer for the fixture server, not a credential.
