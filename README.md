@@ -28,7 +28,7 @@ Every result stays well under a client's tool-result limit (claude.ai cuts at ab
 backslash or tab takes two bytes and other control characters six. The SDK sends a
 structured result twice (text and `structuredContent`), so each copy stays under about
 28 KB of content and both together under 60 KB. A result that was cut says
-`truncated: true`.
+`truncated: true` and how to reach the rest.
 
 | Tool | Kind | What it does |
 |---|---|---|
@@ -37,8 +37,8 @@ structured result twice (text and `structuredContent`), so each copy stays under
 | `list_repos` | read | Repositories the tenant may reach (the tenant's allowlist ∩ what the Forgejo account can see), a page at a time (`limit`, `cursor`; `next_cursor`, `total_repos`). |
 | `list_branches` | read | Branches, with whether each is protected, a page at a time (`limit`, `cursor`; `next_cursor`, `total_branches`). |
 | `list_folder` | read | A folder's entries at a ref (default branch by default), a page at a time: at most 500 and within the budget (`limit`, `cursor`; `next_cursor`, `total_entries`, `truncated`). |
-| `read_file` | read | A file at a ref; text as UTF-8, anything else as base64, in parts that fit the budget. Text: `start_line` (lines counted on `\n` only, like git and grep), `offset` (a character offset within that line, for a line longer than one part), optional `max_lines`. Binary: `offset` in bytes. The result gives `end_line`, `total_lines`, `truncated`, `next_start_line` and `next_offset`; passing those back reads on, so every file up to `max_file_bytes` reassembles exactly. |
-| `diff_branch` | read | A branch's commits and a unified diff per file against the default branch (or `base`), from the merge base. At most 100 commits (their messages within a quarter of the budget), 50 files, and diffs within the rest; `commit_count`, `files_changed` and `truncated` say what was left out. |
+| `read_file` | read | A file at a ref; text as UTF-8, anything else as base64, in parts that fit the budget. Text: `start_line` (lines counted on `\n` only, like git and grep), `offset` (a character offset within that line, for a line longer than one part), optional `max_lines`. Binary: `offset` in bytes. The result gives `end_line`, `total_lines`, `truncated`, `next_start_line` and `next_offset`; passing those back reads on, so every file up to `max_file_bytes` reassembles exactly; past it, and for a blob Forgejo's API won't return, the `note` says to read it with git (`git_access` with `access='read'`). |
+| `diff_branch` | read | A branch's commits and a unified diff per file against the default branch (or `base`), from the merge base, in pages. A page holds at most 100 commits (their messages within a quarter of the budget) and 50 files with their diffs (within the rest); `commits_next_cursor` and `files_next_cursor` start the next page of each (`commits_cursor`, `files_cursor`). A diff longer than a page is cut, and its entry gives `diff_next_offset`: call again with `path` and `diff_offset` to read on. A commit message longer than a page is cut with `message_truncated` and a pointer to git. `commit_count`, `files_changed` and `truncated` say what is not on this page. |
 | `create_branch` | write | A new branch from the default branch (or `from_ref`). |
 | `commit_files` | write | One commit with several files (`POST /repos/{owner}/{repo}/contents`), each created or replaced in full. |
 | `git_access` | write | Plain git (tenants with `[tenants.git_access]`). `access="write"` (default): one of your work branches, made for you when none is given (or checked to be yours), with a `clone_url` holding a short-lived credential, `expires_at`, the `git_config` to commit with, the `steps` to run and what each git `errors` answer means. `access="read"`: reserves and creates nothing; the URL clones and fetches any branch and never pushes. See *Plain git*. |

@@ -6,6 +6,7 @@ can be read on until the file is whole."""
 from __future__ import annotations
 
 import base64
+import difflib
 import hashlib
 import json
 from collections.abc import Iterator
@@ -23,6 +24,7 @@ from alasin_mcp.tools import (
     RESULT_BUDGET,
     _decode_text,
     _line_window,
+    _split_lines,
 )
 from tests.harness import FakeForgejo, FakeRepo, ToolResult, call_tool, fake_services, serve, tenant
 
@@ -276,6 +278,111 @@ async def test_diff_branch_caps_commits_messages_and_diffs() -> None:
     assert wire(r) <= WIRE_LIMIT
 
 
+def _big_branch(commits: int, files: int) -> tuple[FakeRepo, dict[str, str]]:
+    """A branch with ``commits`` long commits and ``files`` added files whose
+    diffs are each longer than one result."""
+    contents = {
+        f"src/m{i:03d}.py": f"# {i}\n" + (ESCAPES * 10 + "ä" * 40 + "\n") * (300 + 40 * i)
+        for i in range(files)
+    }
+    history = [
+        {
+            "sha": f"{i + 1:040x}",
+            "commit": {"message": f"commit {i}\n" + (ESCAPES * 50 + "\n") * (1 + i % 7)},
+            "parents": [{"sha": f"{i:040x}" if i else "b" * 40}],
+        }
+        for i in range(commits)
+    ]
+    repo = FakeRepo(
+        branches={"main": {}, "work": {k: v.encode() for k, v in contents.items()}},
+        compare={
+            "commits": history,
+            "files": [{"filename": k, "status": "added"} for k in contents],
+        },
+    )
+    return repo, contents
+
+
+async def test_diff_branch_pages_reach_every_commit_file_and_diff_line() -> None:
+    repo, contents = _big_branch(commits=140, files=12)
+    with world(repo) as (url, _):
+        s = await sid(url)
+        base = {"session_id": s, "repo": "acme/site", "branch": "work"}
+        messages: list[str] = []
+        args: dict[str, Any] = dict(base)
+        while True:
+            r = await ok(url, "diff_branch", args)
+            assert r.data is not None and wire(r) <= WIRE_LIMIT, wire(r)
+            messages += [c["message"] for c in r.data["commits"]]
+            assert not any(c.get("message_truncated") for c in r.data["commits"])
+            if r.data["commits_next_cursor"] is None:
+                break
+            args = {**base, "commits_cursor": r.data["commits_next_cursor"]}
+        assert messages == [c["commit"]["message"] for c in (repo.compare or {})["commits"]]
+        diffs: dict[str, str] = {}
+        args = dict(base)
+        while True:
+            r = await ok(url, "diff_branch", args)
+            assert r.data is not None and wire(r) <= WIRE_LIMIT, wire(r)
+            assert r.data["truncated"] is True
+            for f in r.data["files"]:
+                text, offset = f["diff"], f.get("diff_next_offset")
+                while offset is not None:
+                    part = await ok(
+                        url, "diff_branch", {**base, "path": f["path"], "diff_offset": offset}
+                    )
+                    assert part.data is not None and wire(part) <= WIRE_LIMIT, wire(part)
+                    text += part.data["diff"]
+                    offset = part.data["diff_next_offset"]
+                diffs[f["path"]] = text
+            if r.data["files_next_cursor"] is None:
+                break
+            args = {**base, "files_cursor": r.data["files_next_cursor"]}
+    assert set(diffs) == set(contents)
+    for name, content in contents.items():
+        expected = "".join(
+            difflib.unified_diff([], _split_lines(content), f"a/{name}", f"b/{name}")
+        )
+        assert diffs[name] == expected, name
+
+
+async def test_diff_branch_refuses_cursors_and_offsets_it_did_not_give() -> None:
+    repo, _ = _big_branch(commits=3, files=2)
+    with world(repo) as (url, _):
+        s = await sid(url)
+        base = {"session_id": s, "repo": "acme/site", "branch": "work"}
+        for bad in (
+            {"commits_cursor": "x"},
+            {"commits_cursor": "3"},
+            {"files_cursor": "-1"},
+            {"files_cursor": "2"},
+            {"diff_offset": 5},
+            {"path": "src/none.py"},
+            {"path": "src/m000.py", "diff_offset": 10_000_000},
+        ):
+            r = await call_tool(url, "p", "diff_branch", {**base, **bad})
+            assert r.is_error, bad
+
+
+async def test_a_commit_message_longer_than_a_page_is_cut_and_says_where_it_is_whole() -> None:
+    repo = FakeRepo(
+        branches={"main": {}, "work": {}},
+        compare={
+            "commits": [
+                {"sha": "1" * 40, "commit": {"message": "x" * 20_000}, "parents": [{"sha": "b"}]}
+            ],
+            "files": [],
+        },
+    )
+    with world(repo) as (url, _):
+        s = await sid(url)
+        r = await ok(url, "diff_branch", {"session_id": s, "repo": "acme/site", "branch": "work"})
+    assert r.data is not None
+    (c,) = r.data["commits"]
+    assert c["message_truncated"] is True and "git_access" in c["note"]
+    assert r.data["truncated"] is True and r.data["commits_next_cursor"] is None
+
+
 async def test_a_small_diff_is_whole() -> None:
     repo = FakeRepo(
         branches={"main": {}, "work": {"a.txt": b"hi\n"}},
@@ -289,6 +396,7 @@ async def test_a_small_diff_is_whole() -> None:
         r = await ok(url, "diff_branch", {"session_id": s, "repo": "acme/site", "branch": "work"})
     assert r.data is not None and r.data["truncated"] is False
     assert "+hi" in r.data["files"][0]["diff"]
+    assert r.data["commits_next_cursor"] is None and r.data["files_next_cursor"] is None
 
 
 async def test_whoami_leaves_no_trace_of_the_person_in_the_audit() -> None:
