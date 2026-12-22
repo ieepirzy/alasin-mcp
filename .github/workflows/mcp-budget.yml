@@ -1,0 +1,133 @@
+# SPDX-License-Identifier: Apache-2.0
+# Tyyni's MCP response budget gate (mcp_response_budget): every alasin-mcp
+# tool, called at its largest realistic input, must fit the Claude clients'
+# tool-result limits, so an agent never acts on a result its client cut off.
+# Template and design: ieepirzy/tyyni examples/ci/tyyni-mcp-budget.yml,
+# docs/design/mcp-response-budget.md.
+#
+# The server under test is ci/mcp_budget_server.py: the real app on
+# 127.0.0.1 over the test suite's fake Forgejo and proposal service, seeded
+# with the largest data each tool meets. No credential of any service: the
+# bearer is a fixed fixture value and every upstream is in-process.
+#
+# Runs only when the MCP surface changes: the `surface` step reads the list
+# from BASE's .tyyni/mcp-budget.json. With no change the job succeeds at once
+# with "skipped: no MCP change" in its summary, so the check always reports
+# (a workflow `paths:` filter would leave a required check pending). Pushes
+# to main and the nightly run always measure, so drift from code outside
+# the surface is still caught. It runs the PR's code, so pull_request only.
+#
+# This repository is public and the job runs on the self-hosted pool: a pull
+# request from a fork does not run it (the `if:` below), only this
+# repository's own branches, pushes to main and the schedule.
+name: MCP response budget
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [main]
+  schedule:
+    - cron: "41 3 * * *"
+permissions:
+  contents: read
+concurrency:
+  group: mcp-budget-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  mcp-budget:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: mira-ci
+    timeout-minutes: 30
+    env:
+      # ieepirzy/tyyni at the merge of tyyni#135; a commit, never a branch.
+      TYYNI_REF: "09ea76f467aacc66d79126205cd92e6a66e44155"
+      # The cases may not shrink since base (mcp_response_budget's base).
+      TYYNI_MCP_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+      # A fixture bearer for the fixture server, not a credential.
+      ALASIN_BUDGET_TOKEN: "alasin-budget-ci-fixture-bearer"
+      ALASIN_BUDGET_PORT: "8765"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: work
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - id: tyyni-token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ vars.TYYNI_APP_CLIENT_ID }}
+          private-key: ${{ secrets.TYYNI_APP_PRIVATE_KEY }}
+          owner: ieepirzy
+          repositories: tyyni
+          permission-contents: read
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: ieepirzy/tyyni
+          ref: ${{ env.TYYNI_REF }}
+          token: ${{ steps.tyyni-token.outputs.token }}
+          path: .tyyni
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: "0.13.0"
+          enable-cache: false
+      - id: surface
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -uo pipefail
+          if [ -z "$BASE" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "measuring: ${{ github.event_name }} always measures" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          code=0
+          why=$(uv run --quiet --project .tyyni --python 3.13 tyyni mcp-surface-changed \
+            --repo work --base "$BASE" --head "$HEAD") || code=$?
+          case "$code" in
+            0) echo "changed=true" >> "$GITHUB_OUTPUT" ;;
+            # 10, never 1: Python exits 1 on any uncaught error.
+            10) echo "changed=false" >> "$GITHUB_OUTPUT" ;;
+            *) echo "changed=true" >> "$GITHUB_OUTPUT"; why="filter error ($code): measuring" ;;
+          esac
+          echo "$why" >> "$GITHUB_STEP_SUMMARY"
+      - if: steps.surface.outputs.changed == 'false'
+        run: |
+          echo "### MCP response budget: skipped: no MCP change" >> "$GITHUB_STEP_SUMMARY"
+      # The fixture server, in the background for the rest of the job (the
+      # runner stops it at the job's end); the measuring step reaches it on
+      # 127.0.0.1 (.tyyni/mcp-budget.json, transport http).
+      - if: steps.surface.outputs.changed == 'true'
+        working-directory: work
+        run: |
+          uv sync --locked --python 3.13 --extra origo
+          # The repository root on the path: the server reuses tests/harness.py.
+          PYTHONPATH=. nohup uv run --locked python ci/mcp_budget_server.py \
+            > "$RUNNER_TEMP/mcp-budget-server.log" 2>&1 &
+          for _ in $(seq 1 60); do
+            curl -sf "http://127.0.0.1:${ALASIN_BUDGET_PORT}/healthz" > /dev/null && exit 0
+            sleep 1
+          done
+          cat "$RUNNER_TEMP/mcp-budget-server.log"
+          echo "::error::the fixture MCP server did not start"
+          exit 1
+      - if: steps.surface.outputs.changed == 'true'
+        uses: ./.tyyni
+        env:
+          ALASIN_BUDGET_AUTHORIZATION: Bearer ${{ env.ALASIN_BUDGET_TOKEN }}
+        with:
+          contract: work/qa/mcp-budget/contract.json
+          output: work
+          contract-sha256: "bba49b4e98bee0bc694536d5a6be307f76788dfdf48f2d6a98389c8b81bb996e"
+          ref: ${{ env.TYYNI_REF }}
+          token: ${{ steps.tyyni-token.outputs.token }}
+          mcp-measure: "true"
+      # The sizes table and the verdict in the job log too, not only in the
+      # step summary, so the PR's reviewers and agents can read them by API.
+      - if: always() && steps.surface.outputs.changed == 'true'
+        run: |
+          cat "$RUNNER_TEMP"/tyyni-mcp-obs-*/mcp_sizes.md 2>/dev/null || true
+          [ -f tyyni-result.json ] && uv run --quiet --project .tyyni --python 3.13 tyyni summary tyyni-result.json || true
+          echo "--- fixture server log"; cat "$RUNNER_TEMP/mcp-budget-server.log" 2>/dev/null || true
