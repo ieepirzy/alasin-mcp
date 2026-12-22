@@ -112,6 +112,34 @@ class ForgejoClient:
             raise
         return resp.content
 
+    async def raw_range(
+        self, r: RepoRef, path: str, ref: str, start: int, length: int
+    ) -> bytes | None:
+        """At most ``length`` bytes of a file from byte ``start``, asked for
+        with a Range header and read as a stream, so a server that ignores
+        the range and sends the whole file is still read only this far."""
+        headers = {"Range": f"bytes={start}-{start + length - 1}"}
+        async with self._http.stream(
+            "GET", f"{r.api_path}/raw/{quote_path(path)}", params={"ref": ref}, headers=headers
+        ) as resp:
+            if resp.status_code == 404:
+                return None
+            if resp.status_code == 416:
+                return b""
+            if resp.status_code >= 300:
+                await resp.aread()
+                raise ForgejoError(resp.status_code, resp.text[:200] or resp.reason_phrase)
+            skip = start if resp.status_code == 200 else 0
+            out = bytearray()
+            async for chunk in resp.aiter_bytes():
+                if skip:
+                    dropped = min(skip, len(chunk))
+                    chunk, skip = chunk[dropped:], skip - dropped
+                out += chunk
+                if len(out) >= length:
+                    break
+            return bytes(out[:length])
+
     async def combined_status(self, r: RepoRef, sha: str) -> dict[str, Any]:
         """A commit's combined status: an overall state and one entry per
         context (CI jobs report here)."""

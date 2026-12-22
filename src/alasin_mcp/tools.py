@@ -556,6 +556,11 @@ _RESULT_KEEP = frozenset(
         "diff_offset",
         "diff_next_offset",
         "diff_length",
+        "message_offset",
+        "message_next_offset",
+        "message_length",
+        "byte_offset",
+        "next_byte_offset",
         "files_changed",
         "tenant",
         "auth_mode",
@@ -930,13 +935,6 @@ def _page(
         page.append(item)
     end = start + len(page)
     return page, (make_cursor(end, key) if end < len(items) else None)
-def _cursor_start(cursor: str, total: int) -> int:
-    """Where a page starts: a cursor this server returned (an index), or 0."""
-    if not cursor:
-        return 0
-    if not (cursor.isascii() and cursor.isdigit()) or int(cursor) >= total:
-        raise InvalidInput("cursor must be a next cursor this tool returned for this branch")
-    return int(cursor)
 
 
 def _char_json_size(ch: str) -> int:
@@ -976,12 +974,45 @@ def _decode_text(data: bytes, cut: bool) -> str | None:
         return None
 
 
-# Every cut says how to reach the rest. Past the tenant's per-file read limit
-# (max_file_bytes) read_file cannot go on; git can.
-BEYOND_READ_LIMIT = (
-    "the file is longer than this server reads through read_file (max_file_bytes); "
-    "read the rest with git: git_access(access='read'), clone, and open the file"
+# Past the tenant's per-file read limit (max_file_bytes), and for a blob
+# Forgejo's API won't return, read_file goes on by byte: a Range read of
+# /raw, never more than one part in memory.
+BYTE_PART = RESULT_BUDGET
+# base64 grows 4/3; a multiple of 3 bytes per part keeps each part's base64
+# whole, so the parts decode one by one.
+B64_PART = RESULT_BUDGET * 3 // 4 // 3 * 3
+BYTES_NOTE = (
+    "the rest of the file is past what read_file reads in one go; pass next_byte_offset "
+    "back as byte_offset to read on, a part at a time, until it is null"
 )
+
+
+def _byte_window(chunk: bytes, byte_offset: int, size: int) -> dict[str, Any]:
+    """One part of a file read by byte: text when the bytes are UTF-8 (a
+    character split at the end is left for the next part), base64
+    otherwise. ``next_byte_offset`` is where the next part starts, or None at
+    the end; the parts put together are the file, byte for byte."""
+    text = _decode_text(chunk, cut=True) if chunk else ""
+    if text is not None and (text or not chunk):
+        n = max(_fit(text, RESULT_BUDGET), 1) if text else 0
+        content = text[:n]
+        used = len(content.encode("utf-8"))
+        encoding = "utf-8"
+    else:
+        part = chunk[:B64_PART]
+        content, used, encoding = base64.b64encode(part).decode(), len(part), "base64"
+    end = byte_offset + used
+    more = end < size
+    window: dict[str, Any] = {
+        "encoding": encoding,
+        "byte_offset": byte_offset,
+        "content": content,
+        "truncated": more,
+        "next_byte_offset": end if more else None,
+    }
+    if more:
+        window["note"] = BYTES_NOTE
+    return window
 
 
 def _line_window(
@@ -1030,7 +1061,9 @@ def _line_window(
         "next_offset": next_offset,
     }
     if cut and next_line is None:
-        window["note"] = BEYOND_READ_LIMIT
+        # The read stopped at the tenant's limit: go on by byte from here.
+        window["next_byte_offset"] = len(text.encode("utf-8"))
+        window["note"] = BYTES_NOTE
     return window
 
 
@@ -1316,7 +1349,9 @@ def build_server(services: Services) -> MCPServer:
         description="Read a file. ref defaults to the default branch. Text comes back as "
         f"utf-8, anything else as base64. About {RESULT_BUDGET // 1000} KB per call: a longer "
         "file comes back in parts with truncated: true; pass next_start_line and "
-        "next_offset back as start_line and offset for the next part.",
+        "next_offset back as start_line and offset for the next part. Past what the server "
+        "reads at once (and for very large files) a part gives next_byte_offset instead: "
+        "pass it back as byte_offset.",
         annotations=READ_ONLY,
         structured_output=True,
     )
@@ -1338,43 +1373,50 @@ def build_server(services: Services) -> MCPServer:
         max_lines: Annotated[
             int, Field(ge=0, description="Most lines to return; 0 means as many as fit.")
         ] = 0,
+        byte_offset: Annotated[
+            int,
+            Field(
+                ge=0,
+                description="Read by byte from here instead of by line: next_byte_offset "
+                "from the last part.",
+            ),
+        ] = 0,
     ) -> dict[str, Any]:
         async def body(call: Call) -> dict[str, Any]:
             r = call.check_repo(repo)
             p = validation.file_path(path)
             rf = validation.ref(ref) if ref else None
+            if byte_offset and (start_line != 1 or offset or max_lines):
+                raise InvalidInput("byte_offset reads by byte: leave start_line, offset, max_lines")
             cred = await call.credential(r)
             async with call.client(cred) as client:
                 meta = await client.contents(r, p, rf)
-            if isinstance(meta, list):
-                raise InvalidInput(f"'{p}' is a folder; use list_folder")
-            if meta.get("type") != "file":
-                raise InvalidInput(f"'{p}' is a {meta.get('type')}, not a file")
-            size = int(meta.get("size") or 0)
-            if meta.get("content") is None and size > 0:
+                if isinstance(meta, list):
+                    raise InvalidInput(f"'{p}' is a folder; use list_folder")
+                if meta.get("type") != "file":
+                    raise InvalidInput(f"'{p}' is a {meta.get('type')}, not a file")
+                size = int(meta.get("size") or 0)
+                out: dict[str, Any] = {"path": p, "sha": meta.get("sha"), "size": size}
                 # Forgejo leaves content out for blobs above its API limit.
-                return {
-                    "path": p,
-                    "sha": meta.get("sha"),
-                    "size": size,
-                    "encoding": None,
-                    "truncated": True,
-                    "content": "",
-                    "note": "Forgejo did not return this file's content (too large for its "
-                    "API); read it with git: git_access(access='read'), clone, and open the file",
-                }
+                if byte_offset or (meta.get("content") is None and size > 0):
+                    if byte_offset >= max(size, 1):
+                        raise InvalidInput(
+                            f"byte_offset {byte_offset} is past the end ({size} bytes)"
+                        )
+                    at = rf or str((await call.repo_info(client, r))["default_branch"])
+                    chunk = await client.raw_range(r, p, at, byte_offset, BYTE_PART)
+                    if chunk is None:
+                        raise InvalidInput(f"'{p}' was not found at {at}")
+                    return {**out, **_byte_window(chunk, byte_offset, size)}
             data = base64.b64decode(meta.get("content") or "")
             limit = call.tenant.max_file_bytes
             cut = len(data) > limit
             data = data[:limit]
             text = _decode_text(data, cut)
-            out: dict[str, Any] = {"path": p, "sha": meta.get("sha"), "size": meta.get("size")}
             if text is None:
-                # base64 grows 4/3; a multiple of 3 bytes per part keeps each
-                # part's base64 whole, so the parts decode one by one.
                 if offset and offset >= len(data):
                     raise InvalidInput(f"offset {offset} is past the end ({len(data)} bytes)")
-                part = data[offset : offset + RESULT_BUDGET * 3 // 4 // 3 * 3]
+                part = data[offset : offset + B64_PART]
                 more = offset + len(part) < len(data)
                 result = {
                     **out,
@@ -1385,7 +1427,9 @@ def build_server(services: Services) -> MCPServer:
                     "content": base64.b64encode(part).decode(),
                 }
                 if cut and not more:
-                    result["note"] = BEYOND_READ_LIMIT
+                    # The read stopped at the tenant's limit: go on by byte.
+                    result["next_byte_offset"] = len(data)
+                    result["note"] = BYTES_NOTE
                 return result
             window = _line_window(text, start_line, offset, max_lines, cut)
             return {**out, "encoding": "utf-8", **window}
@@ -1397,6 +1441,7 @@ def build_server(services: Services) -> MCPServer:
             "start_line": start_line,
             "offset": offset,
             "max_lines": max_lines,
+            "byte_offset": byte_offset,
         }
         return await services.call(ctx, "read_file", args, session_id, body)
 
@@ -1406,7 +1451,9 @@ def build_server(services: Services) -> MCPServer:
         "files_next_cursor say where the next page of each starts (pass them back as "
         "commits_cursor and files_cursor). A diff too long for one result is cut and its "
         "entry gives diff_next_offset: call again with path set to that file and "
-        "diff_offset to read on, until diff_next_offset is null.",
+        "diff_offset to read on, until diff_next_offset is null. A commit message too long "
+        "for one result likewise gives message_next_offset: call again with commit set to "
+        "its sha and message_offset.",
         annotations=READ_ONLY,
         structured_output=True,
     )
@@ -1417,10 +1464,10 @@ def build_server(services: Services) -> MCPServer:
         branch: str,
         base: str = "",
         commits_cursor: Annotated[
-            str, Field(max_length=20, description="commits_next_cursor from the last page.")
+            str, Field(max_length=40, description="commits_next_cursor from the last page.")
         ] = "",
         files_cursor: Annotated[
-            str, Field(max_length=20, description="files_next_cursor from the last page.")
+            str, Field(max_length=40, description="files_next_cursor from the last page.")
         ] = "",
         path: Annotated[
             str, Field(description="Only this file's diff, read from diff_offset.")
@@ -1428,6 +1475,14 @@ def build_server(services: Services) -> MCPServer:
         diff_offset: Annotated[
             int,
             Field(ge=0, description="With path: where to start in its diff, in characters."),
+        ] = 0,
+        commit: Annotated[
+            str,
+            Field(max_length=64, description="Only this commit's message, from message_offset."),
+        ] = "",
+        message_offset: Annotated[
+            int,
+            Field(ge=0, description="With commit: where to start in its message, in characters."),
         ] = 0,
     ) -> dict[str, Any]:
         async def body(call: Call) -> dict[str, Any]:
@@ -1437,6 +1492,12 @@ def build_server(services: Services) -> MCPServer:
             only = validation.file_path(path) if path else None
             if diff_offset and only is None:
                 raise InvalidInput("diff_offset needs path: the file whose diff to read on")
+            if message_offset and not commit:
+                raise InvalidInput(
+                    "message_offset needs commit: the commit whose message to read on"
+                )
+            if only is not None and commit:
+                raise InvalidInput("give path or commit, not both")
             cred = await call.credential(r)
             async with call.client(cred) as client:
                 info = await call.repo_info(client, r)
@@ -1490,8 +1551,36 @@ def build_server(services: Services) -> MCPServer:
                         "truncated": more,
                     }
 
-                c_start = _cursor_start(commits_cursor, len(commits))
-                f_start = _cursor_start(files_cursor, len(files))
+                if commit:
+                    found_c = next((c for c in commits if c.get("sha") == commit), None)
+                    if found_c is None:
+                        raise InvalidInput(f"commit {commit} is not among {head}'s commits")
+                    message = (found_c.get("commit") or {}).get("message") or ""
+                    if message_offset and message_offset >= len(message):
+                        raise InvalidInput(
+                            f"message_offset {message_offset} is past the end "
+                            f"({len(message)} characters)"
+                        )
+                    rest = message[message_offset:]
+                    n = max(_fit(rest, RESULT_BUDGET - 1_000), 1)
+                    more = n < len(rest)
+                    return {
+                        **out,
+                        "commit": commit,
+                        "message_offset": message_offset,
+                        "message_length": len(message),
+                        "message": rest[:n],
+                        "message_next_offset": message_offset + n if more else None,
+                        "truncated": more,
+                    }
+
+                # Bound to the branch being diffed: a cursor given back for
+                # another repo, branch or base, or for the other list, is refused.
+                where = {"repo": r.full_name.casefold(), "branch": head, "base": base_ref}
+                c_key = cursor_key(call, "diff_branch.commits", **where)
+                f_key = cursor_key(call, "diff_branch.files", **where)
+                c_start = read_cursor(commits_cursor, c_key, len(commits))
+                f_start = read_cursor(files_cursor, f_key, len(files))
                 # Commit messages may take a quarter of the budget, diffs the rest.
                 budget = RESULT_BUDGET // 4
                 listed: list[dict[str, Any]] = []
@@ -1504,20 +1593,25 @@ def build_server(services: Services) -> MCPServer:
                     if size > budget:
                         if listed:
                             break  # the next page starts here
-                        # One message longer than a page: cut, and say where it is whole.
-                        n = _fit(message, max(budget - 200, 0))
+                        # One message longer than a page: this part, then
+                        # commit + message_offset.
+                        n = max(_fit(message, max(budget - 300, 0)), 1)
                         entry["message"] = message[:n]
                         entry["message_truncated"] = True
+                        entry["message_next_offset"] = n
                         entry["note"] = (
-                            "message cut; the whole message is in git (git_access "
-                            "access='read', then git log)"
+                            f"message cut at {n} of {len(message)} characters: call "
+                            f"diff_branch with commit={c['sha']} and message_offset={n} "
+                            "for the rest"
                         )
                         size = budget
                     listed.append(entry)
                     budget -= size
                     c_end += 1
                 out["commits"] = listed
-                out["commits_next_cursor"] = str(c_end) if c_end < len(commits) else None
+                out["commits_next_cursor"] = (
+                    make_cursor(c_end, c_key) if c_end < len(commits) else None
+                )
                 budget += RESULT_BUDGET - RESULT_BUDGET // 4
                 diffs: list[dict[str, Any]] = []
                 f_end = f_start
@@ -1563,7 +1657,7 @@ def build_server(services: Services) -> MCPServer:
                     diffs.append(entry)
                     f_end += 1
                 out["files"] = diffs
-                out["files_next_cursor"] = str(f_end) if f_end < len(files) else None
+                out["files_next_cursor"] = make_cursor(f_end, f_key) if f_end < len(files) else None
                 out["truncated"] = (
                     out["commits_next_cursor"] is not None
                     or out["files_next_cursor"] is not None
@@ -1582,6 +1676,8 @@ def build_server(services: Services) -> MCPServer:
             "files_cursor": files_cursor,
             "path": path,
             "diff_offset": diff_offset,
+            "commit": commit,
+            "message_offset": message_offset,
         }
         return await services.call(ctx, "diff_branch", args, session_id, body)
 

@@ -365,6 +365,46 @@ async def test_read_file_returns_large_files_in_line_windows(forgejo, monkeypatc
         assert await err(url, "read_file", {**base, "path": "index.html", "start_line": 99})
 
 
+async def test_read_file_reads_past_the_read_limit_by_byte_on_a_real_forgejo(
+    forgejo, monkeypatch
+) -> None:
+    """Past the tenant's max_file_bytes, read_file goes on by byte through
+    Forgejo's /raw (a Range read), and the parts are the file exactly."""
+    big = "".join(f"const rivi{i} = 'äöå \\t {i}';\n" for i in range(4000))
+    with server(forgejo, monkeypatch) as (url, _, _):
+        sid = (await ok(url, "begin_change", {}))["session_id"]
+        base = {"session_id": sid, "repo": "acme/site"}
+        await ok(url, "create_branch", {**base, "branch": "lane/bytes"})
+        await ok(
+            url,
+            "commit_files",
+            {
+                **base,
+                "branch": "lane/bytes",
+                "message": "Add a file past the read limit",
+                "files": [{"path": "big.js", "content": big}],
+            },
+        )
+    # A tenant that reads at most 30,000 bytes at once.
+    with server(forgejo, monkeypatch, max_file_bytes=30_000) as (url, _, _):
+        sid = (await ok(url, "begin_change", {}))["session_id"]
+        base = {"session_id": sid, "repo": "acme/site"}
+        read = {**base, "path": "big.js", "ref": "lane/bytes"}
+        got, args, calls = "", dict(read), 0
+        while True:
+            f = await ok(url, "read_file", args)
+            calls += 1
+            got += f["content"]
+            if f.get("next_start_line") is not None:
+                args = {**read, "start_line": f["next_start_line"], "offset": f["next_offset"] or 0}
+            elif f.get("next_byte_offset") is not None:
+                assert len(got.encode()) == f["next_byte_offset"]
+                args = {**read, "byte_offset": f["next_byte_offset"]}
+            else:
+                break
+        assert got == big and len(big.encode()) > 30_000 and calls >= 3
+
+
 async def test_whoami_needs_no_session_and_shows_the_tenant(forgejo, monkeypatch) -> None:
     with server(forgejo, monkeypatch) as (url, _, audit):
         me = await ok(url, "whoami", {})

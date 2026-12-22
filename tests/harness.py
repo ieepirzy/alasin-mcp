@@ -127,6 +127,8 @@ class FakeRepo:
     # Commit sha -> its statuses, as Forgejo's combined status lists them.
     statuses: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     description: str = ""
+    # Whether /raw answers a Range header (206) or ignores it (200, whole file).
+    ranges: bool = True
 
 
 @dataclass
@@ -291,7 +293,15 @@ class FakeForgejo:
             files = repo.branches.get(ref, {})
             p = "/".join(rest[1:])
             if p in files:
-                return httpx.Response(200, content=files[p])
+                data = files[p]
+                wanted = request.headers.get("range", "")
+                if wanted.startswith("bytes=") and repo.ranges:
+                    first, _, last = wanted[6:].partition("-")
+                    a, b = int(first), int(last) if last else len(data) - 1
+                    if a >= len(data):
+                        return httpx.Response(416)
+                    return httpx.Response(206, content=data[a : b + 1])
+                return httpx.Response(200, content=data)
             return httpx.Response(404, json={"message": "not found"})
         if rest[0] == "compare":
             return httpx.Response(

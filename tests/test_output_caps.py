@@ -53,11 +53,12 @@ def _env(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @contextmanager
-def world(repo: FakeRepo) -> Iterator[tuple[str, MemoryAuditSink]]:
+def world(repo: FakeRepo, **tenant_kw: Any) -> Iterator[tuple[str, MemoryAuditSink]]:
     fake = FakeForgejo()
     fake.add_host(HOST, TOKEN, "bot", {"acme/site": repo})
     sink = MemoryAuditSink()
-    services = fake_services(fake, [tenant("t", f"https://{HOST}", "TEST_FORGEJO")], sink)
+    t = tenant("t", f"https://{HOST}", "TEST_FORGEJO", **tenant_kw)
+    services = fake_services(fake, [t], sink)
     with serve(build_app(services, Principals({"p": PERSON}))) as url:
         yield url, sink
 
@@ -81,8 +82,10 @@ async def sid(url: str) -> str:
 
 
 async def read_all(url: str, s: str, path: str) -> tuple[bytes, int]:
-    """Follow next_start_line / next_offset to the end; the file and the call count."""
-    args: dict[str, Any] = {"session_id": s, "repo": "acme/site", "path": path}
+    """Follow next_start_line / next_offset, then next_byte_offset, to the
+    end; the file and the call count."""
+    base: dict[str, Any] = {"session_id": s, "repo": "acme/site", "path": path}
+    args = dict(base)
     got, calls = b"", 0
     while True:
         r = await ok(url, "read_file", args)
@@ -90,6 +93,19 @@ async def read_all(url: str, s: str, path: str) -> tuple[bytes, int]:
         calls += 1
         assert wire(r) <= WIRE_LIMIT, wire(r)
         d = r.data
+        if d.get("next_byte_offset") is not None or "byte_offset" in d:
+            got += (
+                base64.b64decode(d["content"])
+                if d["encoding"] == "base64"
+                else d["content"].encode()
+            )
+            if d.get("next_byte_offset") is None:
+                return got, calls
+            # A cut part says so, and how to go on.
+            assert d["truncated"] is True and "byte_offset" in d["note"]
+            assert len(got) == d["next_byte_offset"]
+            args = {**base, "byte_offset": d["next_byte_offset"]}
+            continue
         if d["encoding"] == "base64":
             got += base64.b64decode(d["content"])
             if d["next_offset"] is None:
@@ -118,6 +134,39 @@ async def test_any_text_file_reads_back_exactly_within_the_wire_limit(content: s
     with world(FakeRepo(branches={"main": {"f.txt": data}})) as (url, _):
         got, calls = await read_all(url, await sid(url), "f.txt")
     assert got == data and calls >= 2
+
+
+@pytest.mark.parametrize("ranges", [True, False], ids=["range", "no-range"])
+@pytest.mark.parametrize(
+    "content",
+    [
+        (("ä" * 30 + ESCAPES * 4 + "\n") * 2500).encode(),  # text past the read limit
+        bytes(range(256)) * 400,  # binary past the read limit
+    ],
+    ids=["text", "binary"],
+)
+async def test_a_file_past_the_read_limit_reads_on_by_byte(content: bytes, ranges: bool) -> None:
+    repo = FakeRepo(branches={"main": {"f": content}}, ranges=ranges)
+    with world(repo, max_file_bytes=40_000) as (url, _):
+        got, calls = await read_all(url, await sid(url), "f")
+    assert len(content) > 40_000 and got == content and calls >= 3
+
+
+async def test_a_blob_forgejo_will_not_return_reads_by_byte() -> None:
+    data = ("ä" * 40 + "\n").encode() * 2000
+    repo = FakeRepo(branches={"main": {"big.txt": data}}, null_content={"big.txt"})
+    with world(repo) as (url, _):
+        got, calls = await read_all(url, await sid(url), "big.txt")
+    assert got == data and calls >= 3
+
+
+async def test_byte_offsets_it_did_not_give_are_refused() -> None:
+    with world(FakeRepo(branches={"main": {"f": b"abc\n"}})) as (url, _):
+        s = await sid(url)
+        base = {"session_id": s, "repo": "acme/site", "path": "f"}
+        for bad in ({"byte_offset": 4}, {"byte_offset": 1, "start_line": 2}):
+            r = await call_tool(url, "p", "read_file", {**base, **bad})
+            assert r.is_error, bad
 
 
 async def test_a_binary_file_reads_back_exactly_in_parts() -> None:
@@ -363,9 +412,36 @@ async def test_diff_branch_refuses_cursors_and_offsets_it_did_not_give() -> None
             {"diff_offset": 5},
             {"path": "src/none.py"},
             {"path": "src/m000.py", "diff_offset": 10_000_000},
+            {"message_offset": 5},
+            {"commit": "f" * 40},
+            {"commit": f"{1:040x}", "path": "src/m000.py"},
+            {"commit": f"{1:040x}", "message_offset": 10_000_000},
         ):
             r = await call_tool(url, "p", "diff_branch", {**base, **bad})
             assert r.is_error, bad
+
+
+async def test_diff_cursors_are_bound_to_the_branch_and_their_list() -> None:
+    repo, _ = _big_branch(commits=140, files=3)
+    repo.branches["work2"] = dict(repo.branches["work"])
+    with world(repo) as (url, _):
+        s = await sid(url)
+        base = {"session_id": s, "repo": "acme/site", "branch": "work"}
+        first = await ok(url, "diff_branch", base)
+        assert first.data is not None
+        commits, files = first.data["commits_next_cursor"], first.data["files_next_cursor"]
+        assert commits and files
+        assert not (
+            await call_tool(url, "p", "diff_branch", {**base, "commits_cursor": commits})
+        ).is_error
+        for bad in (
+            {**base, "branch": "work2", "commits_cursor": commits},
+            {**base, "base": "work2", "commits_cursor": commits},
+            {**base, "files_cursor": commits},
+            {**base, "commits_cursor": files},
+        ):
+            r = await call_tool(url, "p", "diff_branch", bad)
+            assert r.is_error and "these arguments" in r.text, bad
 
 
 async def test_a_commit_message_longer_than_a_page_is_cut_and_says_where_it_is_whole() -> None:
@@ -378,13 +454,24 @@ async def test_a_commit_message_longer_than_a_page_is_cut_and_says_where_it_is_w
             "files": [],
         },
     )
+    message = "x" * 20_000
     with world(repo) as (url, _):
         s = await sid(url)
-        r = await ok(url, "diff_branch", {"session_id": s, "repo": "acme/site", "branch": "work"})
-    assert r.data is not None
-    (c,) = r.data["commits"]
-    assert c["message_truncated"] is True and "git_access" in c["note"]
-    assert r.data["truncated"] is True and r.data["commits_next_cursor"] is None
+        base = {"session_id": s, "repo": "acme/site", "branch": "work"}
+        r = await ok(url, "diff_branch", base)
+        assert r.data is not None
+        (c,) = r.data["commits"]
+        assert c["message_truncated"] is True and "message_offset" in c["note"]
+        assert r.data["truncated"] is True and r.data["commits_next_cursor"] is None
+        got, offset = c["message"], c["message_next_offset"]
+        while offset is not None:
+            part = await ok(
+                url, "diff_branch", {**base, "commit": c["sha"], "message_offset": offset}
+            )
+            assert part.data is not None and wire(part) <= WIRE_LIMIT
+            got += part.data["message"]
+            offset = part.data["message_next_offset"]
+    assert got == message
 
 
 async def test_a_small_diff_is_whole() -> None:
@@ -431,4 +518,5 @@ def test_a_character_split_by_the_read_limit_is_still_text() -> None:
 
 def test_a_file_cut_by_the_read_limit_says_so() -> None:
     w = _line_window("a\nb\n", 1, 0, 0, True)
-    assert w["truncated"] is True and w["next_start_line"] is None and "longer" in w["note"]
+    assert w["truncated"] is True and w["next_start_line"] is None
+    assert w["next_byte_offset"] == 4 and "byte_offset" in w["note"]
