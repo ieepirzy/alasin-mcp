@@ -150,7 +150,7 @@ async def test_list_folder_caps_entries_and_says_so() -> None:
     assert r.data is not None
     assert r.data["total_entries"] == MAX_FOLDER_ENTRIES + 100 and r.data["truncated"] is True
     assert 0 < len(r.data["entries"]) <= MAX_FOLDER_ENTRIES
-    assert r.data["next_cursor"] == str(len(r.data["entries"]))
+    assert r.data["next_cursor"].startswith(f"{len(r.data['entries'])}.")
     assert wire(r) <= WIRE_LIMIT
 
 
@@ -182,14 +182,53 @@ async def test_list_branches_pages_every_branch_within_the_limit() -> None:
         assert sorted(b["name"] for b in got) == sorted(["main", *names]) and pages >= 2
         small = await ok(url, "list_branches", {**base, "limit": 3})
         assert small.data is not None
-        assert len(small.data["branches"]) == 3 and small.data["next_cursor"] == "3"
+        assert len(small.data["branches"]) == 3 and small.data["next_cursor"].startswith("3.")
         assert small.data["total_branches"] == 701
-        for bad in ("abc", "-1", "702", "701"):
+        key = small.data["next_cursor"].partition(".")[2]
+        # A size-cut page says more follows, like one cut by limit.
+        first = await ok(url, "list_branches", base)
+        assert first.data is not None and len(first.data["branches"]) < 500
+        assert first.data["next_cursor"] is not None
+        for bad in ("abc", "-1", "3", f"701.{key}", f"-1.{key}", f"3.{key[:-1]}"):
             r = await call_tool(url, "p", "list_branches", {**base, "cursor": bad})
             assert r.is_error, bad
         for bad_limit in (0, 501):
             r = await call_tool(url, "p", "list_branches", {**base, "limit": bad_limit})
             assert r.is_error, bad_limit
+
+
+async def test_a_cursor_is_refused_with_other_arguments() -> None:
+    files = {f"{d}/{'n' * 60}{i:04d}.js": b"x" for d in ("a", "b") for i in range(900)}
+    repos = {
+        "acme/site": FakeRepo(
+            branches={"main": files, **{f"lane/{i:04d}": files for i in range(900)}}
+        ),
+        "acme/other": FakeRepo(branches={"main": {}, **{f"lane/{i:04d}": {} for i in range(900)}}),
+    }
+    fake = FakeForgejo()
+    fake.add_host(HOST, TOKEN, "bot", repos)
+    services = fake_services(fake, [tenant("t", f"https://{HOST}", "TEST_FORGEJO")])
+    with serve(build_app(services, Principals({"p": PERSON}))) as url:
+        s = await sid(url)
+        site = {"session_id": s, "repo": "acme/site"}
+        folder = await ok(url, "list_folder", {**site, "path": "a"})
+        assert folder.data is not None
+        cursor = folder.data["next_cursor"]
+        assert not (
+            await call_tool(url, "p", "list_folder", {**site, "path": "a", "cursor": cursor})
+        ).is_error
+        for other in ({**site, "path": "b"}, {**site, "path": "a", "ref": "lane/0001"}):
+            r = await call_tool(url, "p", "list_folder", {**other, "cursor": cursor})
+            assert r.is_error and "these arguments" in r.text, other
+        branches = await ok(url, "list_branches", {**site, "limit": 10})
+        assert branches.data is not None
+        cursor = branches.data["next_cursor"]
+        r = await call_tool(
+            url, "p", "list_branches", {"session_id": s, "repo": "acme/other", "cursor": cursor}
+        )
+        assert r.is_error and "these arguments" in r.text
+        r = await call_tool(url, "p", "list_repos", {"session_id": s, "cursor": cursor})
+        assert r.is_error
 
 
 async def test_list_repos_pages_every_repository_within_the_limit() -> None:

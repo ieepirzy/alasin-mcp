@@ -34,6 +34,7 @@ import binascii
 import difflib
 import fnmatch
 import hashlib
+import hmac
 import json
 import logging
 import re
@@ -170,7 +171,7 @@ PageLimit = Annotated[
 PageCursor = Annotated[
     str,
     Field(
-        max_length=20,
+        max_length=40,
         description="next_cursor from the previous page; empty for the first page.",
     ),
 ]
@@ -863,18 +864,55 @@ def _json_size(text: str) -> int:
     return len(json.dumps(text, ensure_ascii=False).encode("utf-8")) - 2
 
 
-def _page(
-    items: list[dict[str, Any]], cursor: str, limit: int
-) -> tuple[list[dict[str, Any]], str | None]:
-    """One page of ``items``: from ``cursor`` (an index this function
-    returned, or empty for the start), at most ``limit`` entries and within
-    RESULT_BUDGET bytes of JSON as the text copy shows it. Also the cursor of the next page, or None
-    when this page reaches the end."""
-    if cursor and not (cursor.isascii() and cursor.isdigit()):
-        raise InvalidInput("cursor must be a next_cursor this tool returned")
-    start = int(cursor or 0)
-    if start > len(items) or (cursor and start == len(items)):
+def cursor_key(call: Call, tool: str, **arguments: Any) -> str:
+    """What a cursor is bound to: the caller, the tool and the arguments that
+    choose the list. A cursor given back with any of them changed is refused,
+    so a page never continues another listing."""
+    raw = json.dumps(
+        [call.tenant.id, call.principal.subject, tool, arguments],
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def make_cursor(index: int, key: str) -> str:
+    return f"{index}.{key}"
+
+
+def read_cursor(cursor: str, key: str, total: int) -> int:
+    """Where the page ``cursor`` names starts (0 for none). Refused unless
+    this server made it for the same caller, tool and arguments, and it is
+    inside the list."""
+    if not cursor:
+        return 0
+    index, _, bound = cursor.partition(".")
+    if not (index.isascii() and index.isdigit()) or not hmac.compare_digest(
+        bound.encode(), key.encode()
+    ):
+        raise InvalidInput(
+            "cursor is not one this tool returned for these arguments; "
+            "list again from the start with the same arguments"
+        )
+    start = int(index)
+    if start >= total:
         raise InvalidInput("cursor is past the end; list again from the start")
+    return start
+
+
+def _page(
+    items: list[dict[str, Any]], cursor: str, limit: int, key: str
+) -> tuple[list[dict[str, Any]], str | None]:
+    """One page of ``items``: from ``cursor`` (one this function returned
+    for the same ``key``, or empty for the start), at most ``limit`` entries
+    and within RESULT_BUDGET bytes of JSON as the text copy shows it. Also
+    the cursor of the next page, or None when this page reaches the end: a
+    page cut by size has a next cursor like one cut by ``limit``.
+
+    The first entry of a page is always kept whole: every entry is bounded
+    by Forgejo's own field limits (a name of at most 255 characters, a
+    description of at most 2,048), far under the budget."""
+    start = read_cursor(cursor, key, len(items))
     budget = RESULT_BUDGET
     page: list[dict[str, Any]] = []
     for item in items[start : start + limit]:
@@ -886,7 +924,7 @@ def _page(
             break
         page.append(item)
     end = start + len(page)
-    return page, (str(end) if end < len(items) else None)
+    return page, (make_cursor(end, key) if end < len(items) else None)
 
 
 def _char_json_size(ch: str) -> int:
@@ -1154,7 +1192,8 @@ def build_server(services: Services) -> MCPServer:
                             "archived": bool(r.get("archived")),
                         },
                     )
-            page, next_cursor = _page(list(out.values()), cursor, limit)
+            key = cursor_key(call, "list_repos")
+            page, next_cursor = _page(list(out.values()), cursor, limit, key)
             return {"repos": page, "total_repos": len(out), "next_cursor": next_cursor}
 
         args = {"limit": limit, "cursor": cursor}
@@ -1191,6 +1230,7 @@ def build_server(services: Services) -> MCPServer:
                 ],
                 cursor,
                 limit,
+                cursor_key(call, "list_branches", repo=r.full_name.casefold()),
             )
             return {
                 "default_branch": info.get("default_branch"),
@@ -1238,6 +1278,7 @@ def build_server(services: Services) -> MCPServer:
                 ],
                 cursor,
                 min(limit, MAX_FOLDER_ENTRIES),
+                cursor_key(call, "list_folder", repo=r.full_name.casefold(), path=p, ref=rf),
             )
             return {
                 "path": p,
