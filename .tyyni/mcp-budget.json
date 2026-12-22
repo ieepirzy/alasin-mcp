@@ -1,0 +1,240 @@
+{
+  "schema": "tyyni.mcpbudget.config/1",
+  "comment": "alasin-mcp under Tyyni's MCP response budget gate (tyyni docs/design/mcp-response-budget.md). ci/mcp_budget_server.py serves the real app on 127.0.0.1 over the test suite's fake Forgejo and proposal service (tests/harness.py), seeded with the largest data each tool meets, and creates the session the cases name; the workflow starts it before measuring. The bearer is a fixed fixture value; every upstream is a fake. The write tools (create_branch, commit_files, git_access, propose_change) are measured on their error paths only: the fixture refuses them (a protected branch, git access off, a branch the caller does not own), so nothing is ever written. tests/test_mcp_budget.py runs these same cases in the repository's own CI.",
+  "surface": [
+    "src/alasin_mcp/**",
+    "ci/mcp_budget_server.py",
+    "tests/harness.py",
+    "tests/test_mcp_budget.py",
+    "pyproject.toml",
+    "uv.lock",
+    ".github/workflows/mcp-budget.yml",
+    "qa/mcp-budget/**"
+  ],
+  "servers": [
+    {
+      "name": "alasin",
+      "transport": "http",
+      "url": "http://127.0.0.1:8765/mcp",
+      "headers": {
+        "Authorization": "env:ALASIN_BUDGET_AUTHORIZATION"
+      },
+      "timeout_s": 60,
+      "cases": [
+        {
+          "tool": "whoami",
+          "id": "all-groups-and-repos",
+          "arguments": {}
+        },
+        {
+          "tool": "begin_change",
+          "id": "longest-intent",
+          "arguments": {
+            "intent": "Päivitä hinnasto ja yhteystiedot – Päivitä hinnasto ja yhteystiedot – Päivitä hinnasto ja yhteystiedot – Päivitä hinnasto ja yhteystiedot – Päivitä hinnasto ja yhteystiedot – Päivitä hinnasto ja yhteystiedot – Päivitä hinnasto ja yhteystiedot – Päivitä hinnasto ja yhteystiedot – Päivitä hinnasto ja yhteystiedot – Päivitä hinnasto ja yhteystiedot – Päivitä hinnasto ja yhteystiedot – Päivitä hinnasto ja yhteystiedot – Päivitä hinnasto ja yhteystiedot – Päivitä hinnasto ja yhteystiedot – Päivitä hinnasto ja yhteystiedot – Päivitä hinnasto ja yhteystiedot – Päivitä hinnasto ja yhteystiedot – Päivitä hinnasto ja yhteystiedot – Päivitä hinnasto ja yhteystiedot – Päivitä hinnasto ja yhteystiedot – "
+          }
+        },
+        {
+          "tool": "list_repos",
+          "id": "every-repository",
+          "arguments": {
+            "session_id": "ws_budget-ci-fixture-session"
+          }
+        },
+        {
+          "tool": "list_repos",
+          "id": "unknown-session",
+          "arguments": {
+            "session_id": "ws_not-a-session"
+          },
+          "expect_error": true
+        },
+        {
+          "tool": "list_branches",
+          "id": "every-branch",
+          "arguments": {
+            "session_id": "ws_budget-ci-fixture-session",
+            "repo": "acme/site"
+          }
+        },
+        {
+          "tool": "list_branches",
+          "id": "repository-not-allowed",
+          "arguments": {
+            "session_id": "ws_budget-ci-fixture-session",
+            "repo": "other/repo"
+          },
+          "expect_error": true
+        },
+        {
+          "tool": "list_folder",
+          "id": "largest-folder",
+          "arguments": {
+            "session_id": "ws_budget-ci-fixture-session",
+            "repo": "acme/site",
+            "path": "pages"
+          }
+        },
+        {
+          "tool": "list_folder",
+          "id": "root",
+          "arguments": {
+            "session_id": "ws_budget-ci-fixture-session",
+            "repo": "acme/site"
+          }
+        },
+        {
+          "tool": "list_folder",
+          "id": "a-file",
+          "arguments": {
+            "session_id": "ws_budget-ci-fixture-session",
+            "repo": "acme/site",
+            "path": "README.md"
+          },
+          "expect_error": true
+        },
+        {
+          "tool": "read_file",
+          "id": "escape-heavy-text",
+          "arguments": {
+            "session_id": "ws_budget-ci-fixture-session",
+            "repo": "acme/site",
+            "path": "escapes.txt"
+          }
+        },
+        {
+          "tool": "read_file",
+          "id": "escape-heavy-text-later-part",
+          "arguments": {
+            "session_id": "ws_budget-ci-fixture-session",
+            "repo": "acme/site",
+            "path": "escapes.txt",
+            "start_line": 3000
+          }
+        },
+        {
+          "tool": "read_file",
+          "id": "one-long-line",
+          "arguments": {
+            "session_id": "ws_budget-ci-fixture-session",
+            "repo": "acme/site",
+            "path": "one-line.txt"
+          }
+        },
+        {
+          "tool": "read_file",
+          "id": "long-text",
+          "arguments": {
+            "session_id": "ws_budget-ci-fixture-session",
+            "repo": "acme/site",
+            "path": "README.md"
+          }
+        },
+        {
+          "tool": "read_file",
+          "id": "binary",
+          "arguments": {
+            "session_id": "ws_budget-ci-fixture-session",
+            "repo": "acme/site",
+            "path": "logo.bin"
+          }
+        },
+        {
+          "tool": "read_file",
+          "id": "missing",
+          "arguments": {
+            "session_id": "ws_budget-ci-fixture-session",
+            "repo": "acme/site",
+            "path": "no/such/file.txt"
+          },
+          "expect_error": true
+        },
+        {
+          "tool": "diff_branch",
+          "id": "largest-diff",
+          "arguments": {
+            "session_id": "ws_budget-ci-fixture-session",
+            "repo": "acme/site",
+            "branch": "lane/budget-diff"
+          }
+        },
+        {
+          "tool": "diff_branch",
+          "id": "unknown-session",
+          "arguments": {
+            "session_id": "ws_not-a-session",
+            "repo": "acme/site",
+            "branch": "lane/budget-diff"
+          },
+          "expect_error": true
+        },
+        {
+          "tool": "change_status",
+          "id": "failed-builds-and-checks",
+          "arguments": {
+            "session_id": "ws_budget-ci-fixture-session",
+            "repo": "acme/site",
+            "branch": "lane/budget-diff"
+          }
+        },
+        {
+          "tool": "change_status",
+          "id": "no-such-branch",
+          "arguments": {
+            "session_id": "ws_budget-ci-fixture-session",
+            "repo": "acme/site",
+            "branch": "lane/no-such-branch"
+          },
+          "expect_error": true
+        },
+        {
+          "tool": "create_branch",
+          "id": "protected-branch",
+          "arguments": {
+            "session_id": "ws_budget-ci-fixture-session",
+            "repo": "acme/site",
+            "branch": "main"
+          },
+          "expect_error": true
+        },
+        {
+          "tool": "commit_files",
+          "id": "protected-branch",
+          "arguments": {
+            "session_id": "ws_budget-ci-fixture-session",
+            "repo": "acme/site",
+            "branch": "main",
+            "message": "budget: never written",
+            "files": [
+              {
+                "path": "README.md",
+                "content": "never written\n"
+              }
+            ]
+          },
+          "expect_error": true
+        },
+        {
+          "tool": "git_access",
+          "id": "not-enabled",
+          "arguments": {
+            "session_id": "ws_budget-ci-fixture-session",
+            "repo": "acme/site",
+            "branch": "lane/budget-diff"
+          },
+          "expect_error": true
+        },
+        {
+          "tool": "propose_change",
+          "id": "not-the-owner",
+          "arguments": {
+            "session_id": "ws_budget-ci-fixture-session",
+            "repo": "acme/site",
+            "branch": "lane/budget-diff",
+            "title": "budget: never proposed"
+          },
+          "expect_error": true
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,70 @@
+{
+  "id": "alasin-mcp-budget",
+  "goal": "Every alasin-mcp tool response fits the Claude clients' tool-result limits, so an agent never acts on a cut-off result.",
+  "task_class": "mcp-response-budget",
+  "criteria": [
+    {
+      "id": "mcp",
+      "kind": "constraint",
+      "text": "Every alasin-mcp tool is measured at its largest realistic input, and each response fits the claude_code and claude_ai budgets. The list tools' exemptions end when ieepirzy/alasin-mcp#32 (paging) merges.",
+      "check": {
+        "checker": "mcp_response_budget",
+        "params": {
+          "servers": [
+            "alasin"
+          ],
+          "exempt": [
+            {
+              "tool": "alasin/list_repos",
+              "rule": "budget",
+              "reason": "returns every entry in one result (57,729 characters, 144% of the budget with the seed); https://github.com/ieepirzy/alasin-mcp/pull/32 pages it with limit and cursor under RESULT_BUDGET",
+              "until": "2027-01-31"
+            },
+            {
+              "tool": "alasin/list_branches",
+              "rule": "budget",
+              "reason": "returns every entry in one result (99,301 characters, 248% of the budget with the seed); https://github.com/ieepirzy/alasin-mcp/pull/32 pages it with limit and cursor under RESULT_BUDGET",
+              "until": "2027-01-31"
+            },
+            {
+              "tool": "alasin/list_repos",
+              "rule": "bounded",
+              "reason": "takes no limit or cursor until https://github.com/ieepirzy/alasin-mcp/pull/32 merges (it adds both)",
+              "until": "2027-01-31"
+            },
+            {
+              "tool": "alasin/list_branches",
+              "rule": "bounded",
+              "reason": "takes no limit or cursor until https://github.com/ieepirzy/alasin-mcp/pull/32 merges (it adds both)",
+              "until": "2027-01-31"
+            },
+            {
+              "tool": "alasin/list_folder",
+              "rule": "bounded",
+              "reason": "takes no limit or cursor until https://github.com/ieepirzy/alasin-mcp/pull/32 merges (it adds both)",
+              "until": "2027-01-31"
+            },
+            {
+              "tool": "alasin/list_repos",
+              "rule": "paging",
+              "reason": "https://github.com/ieepirzy/alasin-mcp/pull/32 adds a cursor; the expect_next_cursor cases are added by whichever of https://github.com/ieepirzy/alasin-mcp/pull/32 and this gate merges second",
+              "until": "2027-01-31"
+            },
+            {
+              "tool": "alasin/list_branches",
+              "rule": "paging",
+              "reason": "https://github.com/ieepirzy/alasin-mcp/pull/32 adds a cursor; the expect_next_cursor cases are added by whichever of https://github.com/ieepirzy/alasin-mcp/pull/32 and this gate merges second",
+              "until": "2027-01-31"
+            },
+            {
+              "tool": "alasin/list_folder",
+              "rule": "paging",
+              "reason": "https://github.com/ieepirzy/alasin-mcp/pull/32 adds a cursor; the expect_next_cursor cases are added by whichever of https://github.com/ieepirzy/alasin-mcp/pull/32 and this gate merges second",
+              "until": "2027-01-31"
+            }
+          ]
+        }
+      }
+    }
+  ]
+}
