@@ -546,11 +546,22 @@ _RESULT_KEEP = frozenset(
         "commit",
         "sha",
         "merge_base",
+        "head_sha",
         "url",
         "size",
         "encoding",
         "truncated",
         "next_cursor",
+        "commits_next_cursor",
+        "files_next_cursor",
+        "diff_offset",
+        "diff_next_offset",
+        "diff_length",
+        "message_offset",
+        "message_next_offset",
+        "message_length",
+        "byte_offset",
+        "next_byte_offset",
         "files_changed",
         "tenant",
         "auth_mode",
@@ -964,6 +975,48 @@ def _decode_text(data: bytes, cut: bool) -> str | None:
         return None
 
 
+# Past the tenant's per-file read limit (max_file_bytes), and for a blob
+# Forgejo's API won't return, read_file goes on by byte: a Range read of
+# /raw, never more than one part in memory.
+BYTE_PART = RESULT_BUDGET
+# base64 grows 4/3; a multiple of 3 bytes per part keeps each part's base64
+# whole, so the parts decode one by one.
+B64_PART = RESULT_BUDGET * 3 // 4 // 3 * 3
+BYTES_NOTE = (
+    "the rest of the file is past what read_file reads in one go; pass next_byte_offset "
+    "back as byte_offset, with sha set to this result's sha, to read on, a part at a "
+    "time, until it is null"
+)
+
+
+def _byte_window(chunk: bytes, byte_offset: int, size: int) -> dict[str, Any]:
+    """One part of a file read by byte: text when the bytes are UTF-8 (a
+    character split at the end is left for the next part), base64
+    otherwise. ``next_byte_offset`` is where the next part starts, or None at
+    the end; the parts put together are the file, byte for byte."""
+    text = _decode_text(chunk, cut=True) if chunk else ""
+    if text is not None and (text or not chunk):
+        n = max(_fit(text, RESULT_BUDGET), 1) if text else 0
+        content = text[:n]
+        used = len(content.encode("utf-8"))
+        encoding = "utf-8"
+    else:
+        part = chunk[:B64_PART]
+        content, used, encoding = base64.b64encode(part).decode(), len(part), "base64"
+    end = byte_offset + used
+    more = end < size
+    window: dict[str, Any] = {
+        "encoding": encoding,
+        "byte_offset": byte_offset,
+        "content": content,
+        "truncated": more,
+        "next_byte_offset": end if more else None,
+    }
+    if more:
+        window["note"] = BYTES_NOTE
+    return window
+
+
 def _line_window(
     text: str, start_line: int, offset: int, max_lines: int, cut: bool
 ) -> dict[str, Any]:
@@ -1010,7 +1063,9 @@ def _line_window(
         "next_offset": next_offset,
     }
     if cut and next_line is None:
-        window["note"] = "the file is longer than this server reads; the rest is not available"
+        # The read stopped at the tenant's limit: go on by byte from here.
+        window["next_byte_offset"] = len(text.encode("utf-8"))
+        window["note"] = BYTES_NOTE
     return window
 
 
@@ -1296,7 +1351,9 @@ def build_server(services: Services) -> MCPServer:
         description="Read a file. ref defaults to the default branch. Text comes back as "
         f"utf-8, anything else as base64. About {RESULT_BUDGET // 1000} KB per call: a longer "
         "file comes back in parts with truncated: true; pass next_start_line and "
-        "next_offset back as start_line and offset for the next part.",
+        "next_offset back as start_line and offset for the next part. Past what the server "
+        "reads at once (and for very large files) a part gives next_byte_offset instead: "
+        "pass it back as byte_offset.",
         annotations=READ_ONLY,
         structured_output=True,
     )
@@ -1318,44 +1375,69 @@ def build_server(services: Services) -> MCPServer:
         max_lines: Annotated[
             int, Field(ge=0, description="Most lines to return; 0 means as many as fit.")
         ] = 0,
+        byte_offset: Annotated[
+            int,
+            Field(
+                ge=0,
+                description="Read by byte from here instead of by line: next_byte_offset "
+                "from the last part.",
+            ),
+        ] = 0,
+        sha: Annotated[
+            str,
+            Field(
+                max_length=64,
+                description="With byte_offset: the sha the earlier part returned. A part of "
+                "a file that has changed since is refused, so the parts never mix versions.",
+            ),
+        ] = "",
     ) -> dict[str, Any]:
         async def body(call: Call) -> dict[str, Any]:
             r = call.check_repo(repo)
             p = validation.file_path(path)
             rf = validation.ref(ref) if ref else None
+            if byte_offset and (start_line != 1 or offset or max_lines):
+                raise InvalidInput("byte_offset reads by byte: leave start_line, offset, max_lines")
             cred = await call.credential(r)
             async with call.client(cred) as client:
                 meta = await client.contents(r, p, rf)
-            if isinstance(meta, list):
-                raise InvalidInput(f"'{p}' is a folder; use list_folder")
-            if meta.get("type") != "file":
-                raise InvalidInput(f"'{p}' is a {meta.get('type')}, not a file")
-            size = int(meta.get("size") or 0)
-            if meta.get("content") is None and size > 0:
+                if isinstance(meta, list):
+                    raise InvalidInput(f"'{p}' is a folder; use list_folder")
+                if meta.get("type") != "file":
+                    raise InvalidInput(f"'{p}' is a {meta.get('type')}, not a file")
+                size = int(meta.get("size") or 0)
+                out: dict[str, Any] = {"path": p, "sha": meta.get("sha"), "size": size}
+                # A part by byte is bound to the file's version: the parts of
+                # a file that changed in between would not join.
+                if byte_offset and not sha:
+                    raise InvalidInput("byte_offset needs sha: the sha the earlier part returned")
+                if byte_offset and sha != meta.get("sha"):
+                    raise InvalidInput(
+                        f"'{p}' has changed since the earlier part (sha {sha} is now "
+                        f"{meta.get('sha')}): read it again from the start"
+                    )
                 # Forgejo leaves content out for blobs above its API limit.
-                return {
-                    "path": p,
-                    "sha": meta.get("sha"),
-                    "size": size,
-                    "encoding": None,
-                    "truncated": True,
-                    "content": "",
-                    "note": "Forgejo did not return this file's content (too large for its API)",
-                }
+                if byte_offset or (meta.get("content") is None and size > 0):
+                    if byte_offset >= max(size, 1):
+                        raise InvalidInput(
+                            f"byte_offset {byte_offset} is past the end ({size} bytes)"
+                        )
+                    at = rf or str((await call.repo_info(client, r))["default_branch"])
+                    chunk = await client.raw_range(r, p, at, byte_offset, BYTE_PART)
+                    if chunk is None:
+                        raise InvalidInput(f"'{p}' was not found at {at}")
+                    return {**out, **_byte_window(chunk, byte_offset, size)}
             data = base64.b64decode(meta.get("content") or "")
             limit = call.tenant.max_file_bytes
             cut = len(data) > limit
             data = data[:limit]
             text = _decode_text(data, cut)
-            out: dict[str, Any] = {"path": p, "sha": meta.get("sha"), "size": meta.get("size")}
             if text is None:
-                # base64 grows 4/3; a multiple of 3 bytes per part keeps each
-                # part's base64 whole, so the parts decode one by one.
                 if offset and offset >= len(data):
                     raise InvalidInput(f"offset {offset} is past the end ({len(data)} bytes)")
-                part = data[offset : offset + RESULT_BUDGET * 3 // 4 // 3 * 3]
+                part = data[offset : offset + B64_PART]
                 more = offset + len(part) < len(data)
-                return {
+                result = {
                     **out,
                     "encoding": "base64",
                     "offset": offset,
@@ -1363,6 +1445,11 @@ def build_server(services: Services) -> MCPServer:
                     "next_offset": offset + len(part) if more else None,
                     "content": base64.b64encode(part).decode(),
                 }
+                if cut and not more:
+                    # The read stopped at the tenant's limit: go on by byte.
+                    result["next_byte_offset"] = len(data)
+                    result["note"] = BYTES_NOTE
+                return result
             window = _line_window(text, start_line, offset, max_lines, cut)
             return {**out, "encoding": "utf-8", **window}
 
@@ -1373,22 +1460,73 @@ def build_server(services: Services) -> MCPServer:
             "start_line": start_line,
             "offset": offset,
             "max_lines": max_lines,
+            "byte_offset": byte_offset,
+            "sha": sha,
         }
         return await services.call(ctx, "read_file", args, session_id, body)
 
     @server.tool(
         description="Show what a branch changes compared with the default branch (or base): "
-        "the commits and a unified diff per file.",
+        "the commits and a unified diff per file, in pages. commits_next_cursor and "
+        "files_next_cursor say where the next page of each starts (pass them back as "
+        "commits_cursor and files_cursor; a call with only one of them pages only that list). "
+        "A diff too long for one result is cut and its entry gives diff_next_offset: call "
+        "again with path set to that file, diff_offset and head_sha to read on, until "
+        "diff_next_offset is null. A commit message too long "
+        "for one result likewise gives message_next_offset: call again with commit set to "
+        "its sha and message_offset.",
         annotations=READ_ONLY,
         structured_output=True,
     )
     async def diff_branch(
-        ctx: Context, session_id: SessionId, repo: RepoArg, branch: str, base: str = ""
+        ctx: Context,
+        session_id: SessionId,
+        repo: RepoArg,
+        branch: str,
+        base: str = "",
+        commits_cursor: Annotated[
+            str, Field(max_length=40, description="commits_next_cursor from the last page.")
+        ] = "",
+        files_cursor: Annotated[
+            str, Field(max_length=40, description="files_next_cursor from the last page.")
+        ] = "",
+        path: Annotated[
+            str, Field(description="Only this file's diff, read from diff_offset.")
+        ] = "",
+        diff_offset: Annotated[
+            int,
+            Field(ge=0, description="With path: where to start in its diff, in characters."),
+        ] = 0,
+        commit: Annotated[
+            str,
+            Field(max_length=64, description="Only this commit's message, from message_offset."),
+        ] = "",
+        message_offset: Annotated[
+            int,
+            Field(ge=0, description="With commit: where to start in its message, in characters."),
+        ] = 0,
+        head_sha: Annotated[
+            str,
+            Field(
+                max_length=64,
+                description="With diff_offset: the head_sha the earlier page returned. A "
+                "part of a branch that has moved since is refused.",
+            ),
+        ] = "",
     ) -> dict[str, Any]:
         async def body(call: Call) -> dict[str, Any]:
             r = call.check_repo(repo)
             head = validation.branch(branch)
             call.audit["branch"] = head
+            only = validation.file_path(path) if path else None
+            if diff_offset and only is None:
+                raise InvalidInput("diff_offset needs path: the file whose diff to read on")
+            if message_offset and not commit:
+                raise InvalidInput(
+                    "message_offset needs commit: the commit whose message to read on"
+                )
+            if only is not None and commit:
+                raise InvalidInput("give path or commit, not both")
             cred = await call.credential(r)
             async with call.client(cred) as client:
                 info = await call.repo_info(client, r)
@@ -1401,25 +1539,145 @@ def build_server(services: Services) -> MCPServer:
                     for parent in c.get("parents") or []:
                         if parent.get("sha") not in shas:
                             merge_base = parent["sha"]
-                # Commit messages may take a quarter of the budget, diffs the rest.
-                budget = RESULT_BUDGET // 4
-                truncated = len(commits) > MAX_DIFF_COMMITS
-                listed: list[dict[str, Any]] = []
-                for c in commits[:MAX_DIFF_COMMITS]:
-                    message = ((c.get("commit") or {}).get("message") or "")[:2000]
-                    budget -= 60  # the sha and the keys
-                    n = _fit(message, max(budget, 0))
-                    if budget <= 0 or (n < len(message) and n == 0):
-                        truncated = True
-                        break
-                    truncated = truncated or n < len(message)
-                    listed.append({"sha": c["sha"], "message": message[:n]})
-                    budget -= _json_size(message[:n])
-                budget += RESULT_BUDGET - RESULT_BUDGET // 4
-                diffs: list[dict[str, Any]] = []
                 files = cmp.get("files") or []
-                truncated = truncated or len(files) > MAX_DIFF_FILES
-                for f in files[:MAX_DIFF_FILES]:
+                # The branch's head commit: the one no other listed commit
+                # has as its parent. Diff parts and cursors are bound to it.
+                parents = {p.get("sha") for c in commits for p in c.get("parents") or []}
+                tips = [c["sha"] for c in commits if c["sha"] not in parents]
+                current = tips[-1] if tips else merge_base
+                if diff_offset and not head_sha:
+                    raise InvalidInput(
+                        "diff_offset needs head_sha: the head_sha the earlier page returned"
+                    )
+                if diff_offset and head_sha != current:
+                    raise InvalidInput(
+                        f"{head} has moved since the earlier page (head_sha {head_sha} is now "
+                        f"{current}): read the diff again from diff_offset=0"
+                    )
+                out: dict[str, Any] = {
+                    "base": base_ref,
+                    "merge_base": merge_base,
+                    "head_sha": current,
+                    "branch": head,
+                    "commit_count": len(commits),
+                    "files_changed": len(files),
+                }
+
+                async def diff_text(name: str) -> str | None:
+                    old = _text_or_none(await client.raw(r, name, merge_base))
+                    new = _text_or_none(await client.raw(r, name, head))
+                    if old is None or new is None:
+                        return None
+                    return "".join(difflib.unified_diff(old, new, f"a/{name}", f"b/{name}"))
+
+                if only is not None:
+                    found = next((f for f in files if f.get("filename") == only), None)
+                    if found is None:
+                        raise InvalidInput(f"'{only}' is not among the files {head} changes")
+                    text = await diff_text(only)
+                    if text is None:
+                        return {**out, "path": only, "diff": None, "note": "binary file"}
+                    if diff_offset and diff_offset >= len(text):
+                        raise InvalidInput(
+                            f"diff_offset {diff_offset} is past the end ({len(text)} characters)"
+                        )
+                    rest = text[diff_offset:]
+                    n = max(_fit(rest, RESULT_BUDGET - 1_000), 1)
+                    more = n < len(rest)
+                    return {
+                        **out,
+                        "path": only,
+                        "status": found.get("status"),
+                        "diff_offset": diff_offset,
+                        "diff_length": len(text),
+                        "diff": rest[:n],
+                        "diff_next_offset": diff_offset + n if more else None,
+                        "truncated": more,
+                    }
+
+                if commit:
+                    found_c = next((c for c in commits if c.get("sha") == commit), None)
+                    if found_c is None:
+                        raise InvalidInput(f"commit {commit} is not among {head}'s commits")
+                    message = (found_c.get("commit") or {}).get("message") or ""
+                    if message_offset and message_offset >= len(message):
+                        raise InvalidInput(
+                            f"message_offset {message_offset} is past the end "
+                            f"({len(message)} characters)"
+                        )
+                    rest = message[message_offset:]
+                    n = max(_fit(rest, RESULT_BUDGET - 1_000), 1)
+                    more = n < len(rest)
+                    return {
+                        **out,
+                        "commit": commit,
+                        "message_offset": message_offset,
+                        "message_length": len(message),
+                        "message": rest[:n],
+                        "message_next_offset": message_offset + n if more else None,
+                        "truncated": more,
+                    }
+
+                # Bound to the branch being diffed: a cursor given back for
+                # another repo, branch or base, or for the other list, is refused.
+                # And to its head: a branch that moved lists other commits.
+                where = {
+                    "repo": r.full_name.casefold(),
+                    "branch": head,
+                    "base": base_ref,
+                    "head": current,
+                }
+                c_key = cursor_key(call, "diff_branch.commits", **where)
+                f_key = cursor_key(call, "diff_branch.files", **where)
+                c_start = read_cursor(commits_cursor, c_key, len(commits))
+                f_start = read_cursor(files_cursor, f_key, len(files))
+                # A call with only one cursor pages only that list: the
+                # caller already has the other list's first page.
+                want_commits = bool(commits_cursor) or not files_cursor
+                want_files = bool(files_cursor) or not commits_cursor
+                # Commit messages may take a quarter of the budget, diffs the
+                # rest; a list not asked for leaves its share to the other.
+                share = RESULT_BUDGET // 4 if want_files else RESULT_BUDGET
+                budget = share if want_commits else 0
+                listed: list[dict[str, Any]] = []
+                c_end = c_start
+                for c in commits[c_start : c_start + MAX_DIFF_COMMITS] if want_commits else []:
+                    message = (c.get("commit") or {}).get("message") or ""
+                    # The sha and the keys.
+                    size = 60 + _json_size(message)
+                    entry: dict[str, Any] = {"sha": c["sha"], "message": message}
+                    if size > budget:
+                        if listed:
+                            break  # the next page starts here
+                        # One message longer than a page: this part, then
+                        # commit + message_offset.
+                        n = max(_fit(message, max(budget - 300, 0)), 1)
+                        entry["message"] = message[:n]
+                        entry["message_truncated"] = True
+                        entry["message_next_offset"] = n
+                        entry["note"] = (
+                            f"message cut at {n} of {len(message)} characters: call "
+                            f"diff_branch with commit={c['sha']} and message_offset={n} "
+                            "for the rest"
+                        )
+                        size = budget
+                    listed.append(entry)
+                    budget -= size
+                    c_end += 1
+                if want_commits:
+                    out["commits"] = listed
+                    out["commits_next_cursor"] = (
+                        make_cursor(c_end, c_key) if c_end < len(commits) else None
+                    )
+                if not want_files:
+                    budget = 0
+                elif want_commits:
+                    budget += RESULT_BUDGET - share  # what the commits left, and the rest
+                else:
+                    budget = RESULT_BUDGET
+                diffs: list[dict[str, Any]] = []
+                f_end = f_start
+                for f in files[f_start : f_start + MAX_DIFF_FILES] if want_files else []:
                     raw_name = f.get("filename")
                     try:
                         # Names come from Forgejo, but they still go into URLs
@@ -1429,43 +1687,70 @@ def build_server(services: Services) -> MCPServer:
                         name = None
                     shown = name or str(raw_name)[:200]
                     # The entry's keys, path, status and a note.
-                    budget -= 120 + _json_size(shown)
-                    if budget <= 0:
-                        # Out of room: the rest of the files are left out.
-                        truncated = True
-                        break
-                    entry: dict[str, Any] = {"path": shown, "status": f.get("status")}
+                    need = 200 + _json_size(shown)
+                    if need > budget and diffs:
+                        break  # the next page starts here
+                    budget -= need
+                    entry = {"path": shown, "status": f.get("status")}
                     if name is None:
                         entry["diff"] = None
                         entry["note"] = "skipped: path not accepted by the server"
-                        diffs.append(entry)
-                        continue
-                    old = _text_or_none(await client.raw(r, name, merge_base))
-                    new = _text_or_none(await client.raw(r, name, head))
-                    if old is None or new is None:
-                        entry["diff"] = None
-                        entry["note"] = "binary file"
                     else:
-                        text = "".join(difflib.unified_diff(old, new, f"a/{name}", f"b/{name}"))
-                        n = _fit(text, budget)
-                        entry["diff"] = text[:n]
-                        if n < len(text):
-                            entry["note"] = "diff truncated"
-                            truncated = True
-                        budget -= _json_size(text[:n])
+                        text = await diff_text(name)
+                        if text is None:
+                            entry["diff"] = None
+                            entry["note"] = "binary file"
+                        elif _json_size(text) <= budget:
+                            entry["diff"] = text
+                            budget -= _json_size(text)
+                        elif diffs:
+                            break  # whole on the next page
+                        else:
+                            # Longer than a page: this part, then path + diff_offset.
+                            n = max(_fit(text, max(budget, 0)), 1)
+                            entry["diff"] = text[:n]
+                            entry["diff_next_offset"] = n
+                            entry["note"] = (
+                                f"diff cut at {n} of {len(text)} characters: call "
+                                f"diff_branch with this path, diff_offset={n} and "
+                                f"head_sha={current} for the rest"
+                            )
+                            budget = 0
                     diffs.append(entry)
-            return {
-                "base": base_ref,
-                "merge_base": merge_base,
-                "branch": head,
-                "commits": listed,
-                "commit_count": len(commits),
-                "files_changed": len(files),
-                "files": diffs,
-                "truncated": truncated,
-            }
+                    f_end += 1
+                if want_files:
+                    out["files"] = diffs
+                    out["files_next_cursor"] = (
+                        make_cursor(f_end, f_key) if f_end < len(files) else None
+                    )
+                if not (want_commits and want_files):
+                    out["note"] = (
+                        "only the "
+                        + ("commits" if want_commits else "files")
+                        + " list is paged in this call; pass both cursors to page both"
+                    )
+                out["truncated"] = (
+                    out.get("commits_next_cursor") is not None
+                    or out.get("files_next_cursor") is not None
+                    or any(
+                        "diff_next_offset" in d or d.get("message_truncated")
+                        for d in listed + diffs
+                    )
+                )
+            return out
 
-        args = {"repo": repo, "branch": branch, "base": base}
+        args = {
+            "repo": repo,
+            "branch": branch,
+            "base": base,
+            "commits_cursor": commits_cursor,
+            "files_cursor": files_cursor,
+            "path": path,
+            "diff_offset": diff_offset,
+            "commit": commit,
+            "message_offset": message_offset,
+            "head_sha": head_sha,
+        }
         return await services.call(ctx, "diff_branch", args, session_id, body)
 
     @server.tool(
