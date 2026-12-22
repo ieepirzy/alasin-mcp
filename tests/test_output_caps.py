@@ -104,7 +104,7 @@ async def read_all(url: str, s: str, path: str) -> tuple[bytes, int]:
             # A cut part says so, and how to go on.
             assert d["truncated"] is True and "byte_offset" in d["note"]
             assert len(got) == d["next_byte_offset"]
-            args = {**base, "byte_offset": d["next_byte_offset"]}
+            args = {**base, "byte_offset": d["next_byte_offset"], "sha": d["sha"]}
             continue
         if d["encoding"] == "base64":
             got += base64.b64decode(d["content"])
@@ -379,7 +379,14 @@ async def test_diff_branch_pages_reach_every_commit_file_and_diff_line() -> None
                 text, offset = f["diff"], f.get("diff_next_offset")
                 while offset is not None:
                     part = await ok(
-                        url, "diff_branch", {**base, "path": f["path"], "diff_offset": offset}
+                        url,
+                        "diff_branch",
+                        {
+                            **base,
+                            "path": f["path"],
+                            "diff_offset": offset,
+                            "head_sha": r.data["head_sha"],
+                        },
                     )
                     assert part.data is not None and wire(part) <= WIRE_LIMIT, wire(part)
                     text += part.data["diff"]
@@ -411,7 +418,8 @@ async def test_diff_branch_refuses_cursors_and_offsets_it_did_not_give() -> None
             {"files_cursor": "2"},
             {"diff_offset": 5},
             {"path": "src/none.py"},
-            {"path": "src/m000.py", "diff_offset": 10_000_000},
+            {"path": "src/m000.py", "diff_offset": 10_000_000, "head_sha": f"{3:040x}"},
+            {"path": "src/m000.py", "diff_offset": 5},
             {"message_offset": 5},
             {"commit": "f" * 40},
             {"commit": f"{1:040x}", "path": "src/m000.py"},
@@ -520,3 +528,69 @@ def test_a_file_cut_by_the_read_limit_says_so() -> None:
     w = _line_window("a\nb\n", 1, 0, 0, True)
     assert w["truncated"] is True and w["next_start_line"] is None
     assert w["next_byte_offset"] == 4 and "byte_offset" in w["note"]
+
+
+async def test_a_byte_part_of_a_file_that_changed_is_refused() -> None:
+    data = bytes(range(256)) * 400
+    repo = FakeRepo(branches={"main": {"f": data}}, null_content={"f"})
+    with world(repo) as (url, _):
+        s = await sid(url)
+        base = {"session_id": s, "repo": "acme/site", "path": "f"}
+        first = await ok(url, "read_file", base)
+        assert first.data is not None and first.data["next_byte_offset"]
+        at = {**base, "byte_offset": first.data["next_byte_offset"]}
+        # Without the sha the part could come from any version.
+        r = await call_tool(url, "p", "read_file", at)
+        assert r.is_error and "needs sha" in r.text
+        assert not (
+            await call_tool(url, "p", "read_file", {**at, "sha": first.data["sha"]})
+        ).is_error
+        repo.branches["main"]["f"] = data[::-1]
+        r = await call_tool(url, "p", "read_file", {**at, "sha": first.data["sha"]})
+        assert r.is_error and "has changed" in r.text
+
+
+async def test_a_diff_part_of_a_branch_that_moved_is_refused() -> None:
+    repo, contents = _big_branch(commits=3, files=1)
+    with world(repo) as (url, _):
+        s = await sid(url)
+        base = {"session_id": s, "repo": "acme/site", "branch": "work"}
+        first = await ok(url, "diff_branch", base)
+        assert first.data is not None
+        head = first.data["head_sha"]
+        assert head == f"{3:040x}"
+        (f,) = first.data["files"]
+        at = {**base, "path": f["path"], "diff_offset": f["diff_next_offset"]}
+        r = await call_tool(url, "p", "diff_branch", at)
+        assert r.is_error and "needs head_sha" in r.text
+        assert not (await call_tool(url, "p", "diff_branch", {**at, "head_sha": head})).is_error
+        # A new commit on the branch: the earlier part's offsets and
+        # cursors no longer describe it.
+        history = (repo.compare or {})["commits"]
+        history.append(
+            {"sha": f"{4:040x}", "commit": {"message": "more"}, "parents": [{"sha": head}]}
+        )
+        r = await call_tool(url, "p", "diff_branch", {**at, "head_sha": head})
+        assert r.is_error and "has moved" in r.text
+
+
+async def test_one_cursor_pages_only_its_own_list() -> None:
+    repo, _ = _big_branch(commits=140, files=3)
+    with world(repo) as (url, _):
+        s = await sid(url)
+        base = {"session_id": s, "repo": "acme/site", "branch": "work"}
+        first = await ok(url, "diff_branch", base)
+        assert first.data is not None
+        commits, files = first.data["commits_next_cursor"], first.data["files_next_cursor"]
+        assert commits and files
+        only_files = await ok(url, "diff_branch", {**base, "files_cursor": files})
+        assert only_files.data is not None
+        # The first page of commits is not sent again.
+        assert "commits" not in only_files.data and only_files.data["files"]
+        only_commits = await ok(url, "diff_branch", {**base, "commits_cursor": commits})
+        assert only_commits.data is not None
+        assert "files" not in only_commits.data and only_commits.data["commits"]
+        both = await ok(
+            url, "diff_branch", {**base, "commits_cursor": commits, "files_cursor": files}
+        )
+        assert both.data is not None and both.data["commits"] and both.data["files"]

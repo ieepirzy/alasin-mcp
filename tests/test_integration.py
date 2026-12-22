@@ -399,7 +399,7 @@ async def test_read_file_reads_past_the_read_limit_by_byte_on_a_real_forgejo(
                 args = {**read, "start_line": f["next_start_line"], "offset": f["next_offset"] or 0}
             elif f.get("next_byte_offset") is not None:
                 assert len(got.encode()) == f["next_byte_offset"]
-                args = {**read, "byte_offset": f["next_byte_offset"]}
+                args = {**read, "byte_offset": f["next_byte_offset"], "sha": f["sha"]}
             else:
                 break
         assert got == big and len(big.encode()) > 30_000 and calls >= 3

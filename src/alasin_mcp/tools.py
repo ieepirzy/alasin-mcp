@@ -546,6 +546,7 @@ _RESULT_KEEP = frozenset(
         "commit",
         "sha",
         "merge_base",
+        "head_sha",
         "url",
         "size",
         "encoding",
@@ -983,7 +984,8 @@ BYTE_PART = RESULT_BUDGET
 B64_PART = RESULT_BUDGET * 3 // 4 // 3 * 3
 BYTES_NOTE = (
     "the rest of the file is past what read_file reads in one go; pass next_byte_offset "
-    "back as byte_offset to read on, a part at a time, until it is null"
+    "back as byte_offset, with sha set to this result's sha, to read on, a part at a "
+    "time, until it is null"
 )
 
 
@@ -1381,6 +1383,14 @@ def build_server(services: Services) -> MCPServer:
                 "from the last part.",
             ),
         ] = 0,
+        sha: Annotated[
+            str,
+            Field(
+                max_length=64,
+                description="With byte_offset: the sha the earlier part returned. A part of "
+                "a file that has changed since is refused, so the parts never mix versions.",
+            ),
+        ] = "",
     ) -> dict[str, Any]:
         async def body(call: Call) -> dict[str, Any]:
             r = call.check_repo(repo)
@@ -1397,6 +1407,15 @@ def build_server(services: Services) -> MCPServer:
                     raise InvalidInput(f"'{p}' is a {meta.get('type')}, not a file")
                 size = int(meta.get("size") or 0)
                 out: dict[str, Any] = {"path": p, "sha": meta.get("sha"), "size": size}
+                # A part by byte is bound to the file's version: the parts of
+                # a file that changed in between would not join.
+                if byte_offset and not sha:
+                    raise InvalidInput("byte_offset needs sha: the sha the earlier part returned")
+                if byte_offset and sha != meta.get("sha"):
+                    raise InvalidInput(
+                        f"'{p}' has changed since the earlier part (sha {sha} is now "
+                        f"{meta.get('sha')}): read it again from the start"
+                    )
                 # Forgejo leaves content out for blobs above its API limit.
                 if byte_offset or (meta.get("content") is None and size > 0):
                     if byte_offset >= max(size, 1):
@@ -1442,6 +1461,7 @@ def build_server(services: Services) -> MCPServer:
             "offset": offset,
             "max_lines": max_lines,
             "byte_offset": byte_offset,
+            "sha": sha,
         }
         return await services.call(ctx, "read_file", args, session_id, body)
 
@@ -1449,9 +1469,10 @@ def build_server(services: Services) -> MCPServer:
         description="Show what a branch changes compared with the default branch (or base): "
         "the commits and a unified diff per file, in pages. commits_next_cursor and "
         "files_next_cursor say where the next page of each starts (pass them back as "
-        "commits_cursor and files_cursor). A diff too long for one result is cut and its "
-        "entry gives diff_next_offset: call again with path set to that file and "
-        "diff_offset to read on, until diff_next_offset is null. A commit message too long "
+        "commits_cursor and files_cursor; a call with only one of them pages only that list). "
+        "A diff too long for one result is cut and its entry gives diff_next_offset: call "
+        "again with path set to that file, diff_offset and head_sha to read on, until "
+        "diff_next_offset is null. A commit message too long "
         "for one result likewise gives message_next_offset: call again with commit set to "
         "its sha and message_offset.",
         annotations=READ_ONLY,
@@ -1484,6 +1505,14 @@ def build_server(services: Services) -> MCPServer:
             int,
             Field(ge=0, description="With commit: where to start in its message, in characters."),
         ] = 0,
+        head_sha: Annotated[
+            str,
+            Field(
+                max_length=64,
+                description="With diff_offset: the head_sha the earlier page returned. A "
+                "part of a branch that has moved since is refused.",
+            ),
+        ] = "",
     ) -> dict[str, Any]:
         async def body(call: Call) -> dict[str, Any]:
             r = call.check_repo(repo)
@@ -1511,9 +1540,24 @@ def build_server(services: Services) -> MCPServer:
                         if parent.get("sha") not in shas:
                             merge_base = parent["sha"]
                 files = cmp.get("files") or []
+                # The branch's head commit: the one no other listed commit
+                # has as its parent. Diff parts and cursors are bound to it.
+                parents = {p.get("sha") for c in commits for p in c.get("parents") or []}
+                tips = [c["sha"] for c in commits if c["sha"] not in parents]
+                current = tips[-1] if tips else merge_base
+                if diff_offset and not head_sha:
+                    raise InvalidInput(
+                        "diff_offset needs head_sha: the head_sha the earlier page returned"
+                    )
+                if diff_offset and head_sha != current:
+                    raise InvalidInput(
+                        f"{head} has moved since the earlier page (head_sha {head_sha} is now "
+                        f"{current}): read the diff again from diff_offset=0"
+                    )
                 out: dict[str, Any] = {
                     "base": base_ref,
                     "merge_base": merge_base,
+                    "head_sha": current,
                     "branch": head,
                     "commit_count": len(commits),
                     "files_changed": len(files),
@@ -1576,16 +1620,28 @@ def build_server(services: Services) -> MCPServer:
 
                 # Bound to the branch being diffed: a cursor given back for
                 # another repo, branch or base, or for the other list, is refused.
-                where = {"repo": r.full_name.casefold(), "branch": head, "base": base_ref}
+                # And to its head: a branch that moved lists other commits.
+                where = {
+                    "repo": r.full_name.casefold(),
+                    "branch": head,
+                    "base": base_ref,
+                    "head": current,
+                }
                 c_key = cursor_key(call, "diff_branch.commits", **where)
                 f_key = cursor_key(call, "diff_branch.files", **where)
                 c_start = read_cursor(commits_cursor, c_key, len(commits))
                 f_start = read_cursor(files_cursor, f_key, len(files))
-                # Commit messages may take a quarter of the budget, diffs the rest.
-                budget = RESULT_BUDGET // 4
+                # A call with only one cursor pages only that list: the
+                # caller already has the other list's first page.
+                want_commits = bool(commits_cursor) or not files_cursor
+                want_files = bool(files_cursor) or not commits_cursor
+                # Commit messages may take a quarter of the budget, diffs the
+                # rest; a list not asked for leaves its share to the other.
+                share = RESULT_BUDGET // 4 if want_files else RESULT_BUDGET
+                budget = share if want_commits else 0
                 listed: list[dict[str, Any]] = []
                 c_end = c_start
-                for c in commits[c_start : c_start + MAX_DIFF_COMMITS]:
+                for c in commits[c_start : c_start + MAX_DIFF_COMMITS] if want_commits else []:
                     message = (c.get("commit") or {}).get("message") or ""
                     # The sha and the keys.
                     size = 60 + _json_size(message)
@@ -1608,14 +1664,20 @@ def build_server(services: Services) -> MCPServer:
                     listed.append(entry)
                     budget -= size
                     c_end += 1
-                out["commits"] = listed
-                out["commits_next_cursor"] = (
-                    make_cursor(c_end, c_key) if c_end < len(commits) else None
-                )
-                budget += RESULT_BUDGET - RESULT_BUDGET // 4
+                if want_commits:
+                    out["commits"] = listed
+                    out["commits_next_cursor"] = (
+                        make_cursor(c_end, c_key) if c_end < len(commits) else None
+                    )
+                if not want_files:
+                    budget = 0
+                elif want_commits:
+                    budget += RESULT_BUDGET - share  # what the commits left, and the rest
+                else:
+                    budget = RESULT_BUDGET
                 diffs: list[dict[str, Any]] = []
                 f_end = f_start
-                for f in files[f_start : f_start + MAX_DIFF_FILES]:
+                for f in files[f_start : f_start + MAX_DIFF_FILES] if want_files else []:
                     raw_name = f.get("filename")
                     try:
                         # Names come from Forgejo, but they still go into URLs
@@ -1650,17 +1712,26 @@ def build_server(services: Services) -> MCPServer:
                             entry["diff_next_offset"] = n
                             entry["note"] = (
                                 f"diff cut at {n} of {len(text)} characters: call "
-                                "diff_branch with this path and diff_offset="
-                                f"{n} for the rest"
+                                f"diff_branch with this path, diff_offset={n} and "
+                                f"head_sha={current} for the rest"
                             )
                             budget = 0
                     diffs.append(entry)
                     f_end += 1
-                out["files"] = diffs
-                out["files_next_cursor"] = make_cursor(f_end, f_key) if f_end < len(files) else None
+                if want_files:
+                    out["files"] = diffs
+                    out["files_next_cursor"] = (
+                        make_cursor(f_end, f_key) if f_end < len(files) else None
+                    )
+                if not (want_commits and want_files):
+                    out["note"] = (
+                        "only the "
+                        + ("commits" if want_commits else "files")
+                        + " list is paged in this call; pass both cursors to page both"
+                    )
                 out["truncated"] = (
-                    out["commits_next_cursor"] is not None
-                    or out["files_next_cursor"] is not None
+                    out.get("commits_next_cursor") is not None
+                    or out.get("files_next_cursor") is not None
                     or any(
                         "diff_next_offset" in d or d.get("message_truncated")
                         for d in listed + diffs
@@ -1678,6 +1749,7 @@ def build_server(services: Services) -> MCPServer:
             "diff_offset": diff_offset,
             "commit": commit,
             "message_offset": message_offset,
+            "head_sha": head_sha,
         }
         return await services.call(ctx, "diff_branch", args, session_id, body)
 

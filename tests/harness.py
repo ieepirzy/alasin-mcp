@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import socket
 import threading
@@ -277,7 +278,8 @@ class FakeForgejo:
                         "type": "file",
                         "path": p,
                         "name": p.rsplit("/", 1)[-1],
-                        "sha": f"sha-{p}",
+                        # Like git, the sha follows the content.
+                        "sha": hashlib.sha1(data, usedforsecurity=False).hexdigest(),
                         "size": len(data),
                         "content": content,
                     },
