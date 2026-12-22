@@ -671,7 +671,7 @@ def test_git_folder_any_case_rejected(path: str) -> None:
         validation.file_path(path)
 
 
-async def test_read_file_with_withheld_content_is_flagged() -> None:
+async def test_read_file_with_withheld_content_reads_it_by_byte() -> None:
     fake = _fake()
     fake.hosts[HOST]["repos"]["acme/site"].null_content.add("README.md")
     for r in running(fake):
@@ -680,7 +680,9 @@ async def test_read_file_with_withheld_content_is_flagged() -> None:
             r.url, "gw", "read_file", {"session_id": sid, "repo": "acme/site", "path": "README.md"}
         )
         assert not res.is_error and res.data is not None
-        assert res.data["truncated"] is True and res.data["content"] == ""
+        # Forgejo's API withheld the content: read_file reads /raw by byte instead.
+        assert res.data["content"] == "hi\n" and res.data["byte_offset"] == 0
+        assert res.data["truncated"] is False and res.data["next_byte_offset"] is None
 
 
 # -- branch creation by webhook --------------------------------------------------------------------
