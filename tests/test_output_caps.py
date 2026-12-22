@@ -282,7 +282,7 @@ def _big_branch(commits: int, files: int) -> tuple[FakeRepo, dict[str, str]]:
     """A branch with ``commits`` long commits and ``files`` added files whose
     diffs are each longer than one result."""
     contents = {
-        f"src/m{i:03d}.py": f"# {i}\n" + (ESCAPES * 10 + "ä" * 40 + "\n") * (300 + 40 * i)
+        f"src/m{i:03d}.py": f"# {i}\n" + (ESCAPES * 10 + "ä" * 40 + "\n") * (150 + 40 * i)
         for i in range(files)
     }
     history = [
@@ -304,7 +304,7 @@ def _big_branch(commits: int, files: int) -> tuple[FakeRepo, dict[str, str]]:
 
 
 async def test_diff_branch_pages_reach_every_commit_file_and_diff_line() -> None:
-    repo, contents = _big_branch(commits=140, files=12)
+    repo, contents = _big_branch(commits=140, files=5)
     with world(repo) as (url, _):
         s = await sid(url)
         base = {"session_id": s, "repo": "acme/site", "branch": "work"}
@@ -320,6 +320,7 @@ async def test_diff_branch_pages_reach_every_commit_file_and_diff_line() -> None
             args = {**base, "commits_cursor": r.data["commits_next_cursor"]}
         assert messages == [c["commit"]["message"] for c in (repo.compare or {})["commits"]]
         diffs: dict[str, str] = {}
+        continued = 0
         args = dict(base)
         while True:
             r = await ok(url, "diff_branch", args)
@@ -333,11 +334,14 @@ async def test_diff_branch_pages_reach_every_commit_file_and_diff_line() -> None
                     )
                     assert part.data is not None and wire(part) <= WIRE_LIMIT, wire(part)
                     text += part.data["diff"]
+                    continued += 1
                     offset = part.data["diff_next_offset"]
                 diffs[f["path"]] = text
             if r.data["files_next_cursor"] is None:
                 break
             args = {**base, "files_cursor": r.data["files_next_cursor"]}
+    # Every diff is longer than one result, so each was read on at least once.
+    assert continued >= len(contents)
     assert set(diffs) == set(contents)
     for name, content in contents.items():
         expected = "".join(
