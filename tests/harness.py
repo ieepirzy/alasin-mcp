@@ -126,6 +126,7 @@ class FakeRepo:
     null_content: set[str] = field(default_factory=set)
     # Commit sha -> its statuses, as Forgejo's combined status lists them.
     statuses: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    description: str = ""
 
 
 @dataclass
@@ -194,7 +195,7 @@ class FakeForgejo:
         if parts == ["user", "repos"]:
             page = int(request.url.params.get("page", "1"))
             items = [
-                {"full_name": k, "default_branch": v.default_branch, "description": ""}
+                {"full_name": k, "default_branch": v.default_branch, "description": v.description}
                 for k, v in repos.items()
             ]
             return httpx.Response(200, json=items if page == 1 else [])
