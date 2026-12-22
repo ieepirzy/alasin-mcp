@@ -61,6 +61,12 @@
               "rule": "paging",
               "reason": "https://github.com/ieepirzy/alasin-mcp/pull/32 adds a cursor; the expect_next_cursor cases are added by whichever of https://github.com/ieepirzy/alasin-mcp/pull/32 and this gate merges second",
               "until": "2027-01-31"
+            },
+            {
+              "tool": "alasin/diff_branch",
+              "rule": "paging",
+              "reason": "alasin-mcp#34 (https://github.com/ieepirzy/alasin-mcp/pull/34) gives diff_branch commits_cursor and files_cursor; until its cursor cases land with it, this keeps the gate from failing when #34 merges first",
+              "until": "2027-01-31"
             }
           ]
         }

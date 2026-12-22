@@ -120,7 +120,7 @@ jobs:
         with:
           contract: work/qa/mcp-budget/contract.json
           output: work
-          contract-sha256: "637c22bdec0b12def5a356331194df3fd2f9c19071765db2f5c87e480344a1a4"
+          contract-sha256: "bba49b4e98bee0bc694536d5a6be307f76788dfdf48f2d6a98389c8b81bb996e"
           ref: ${{ env.TYYNI_REF }}
           token: ${{ steps.tyyni-token.outputs.token }}
           mcp-measure: "true"
